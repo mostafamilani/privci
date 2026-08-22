@@ -7,25 +7,6 @@ This repository contains the experimental pipeline for fairness-constrained diff
 - evaluation (fidelity, conditional independence/fairness, utility)
 - plotting and hypothesis-testing scripts used for paper artifacts
 
-## Paper
-
-If you use this code, please cite:
-
-Naeim Ghahramanpour and Mostafa Milani. "Structure Selection for Fairness-Constrained Differentially Private Data Synthesis." In *2026 IEEE 42nd International Conference on Data Engineering Workshops (ICDEW)*, Montreal, QC, Canada, May 4-8, 2026. IEEE, 2026. DOI: 10.1109/ICDEW71238.2026.00012.
-
-```bibtex
-@inproceedings{ghahramanpour2026privci,
-  author    = {Naeim Ghahramanpour and Mostafa Milani},
-  title     = {Structure Selection for Fairness-Constrained Differentially Private Data Synthesis},
-  booktitle = {2026 IEEE 42nd International Conference on Data Engineering Workshops (ICDEW)},
-  year      = {2026},
-  address   = {Montreal, QC, Canada},
-  month     = {May},
-  doi       = {10.1109/ICDEW71238.2026.00012},
-  publisher = {IEEE}
-}
-```
-
 ## Repository Structure
 
 - `src/privci/preprocess.py`: dataset preparation and stratified CV split creation
@@ -204,3 +185,22 @@ PYTHONPATH=src python src/privci/evaluate-all.py --config config/config.fast.yam
 ## License
 
 No license file is currently included. Add a license before public release (for example, MIT, BSD-3-Clause, or Apache-2.0).
+
+## Paper
+
+If you use this code, please cite:
+
+Naeim Ghahramanpour and Mostafa Milani. "Structure Selection for Fairness-Constrained Differentially Private Data Synthesis." In *2026 IEEE 42nd International Conference on Data Engineering Workshops (ICDEW)*, Montreal, QC, Canada, May 4-8, 2026. IEEE, 2026. DOI: 10.1109/ICDEW71238.2026.00012.
+
+```bibtex
+@inproceedings{ghahramanpour2026privci,
+  author    = {Naeim Ghahramanpour and Mostafa Milani},
+  title     = {Structure Selection for Fairness-Constrained Differentially Private Data Synthesis},
+  booktitle = {2026 IEEE 42nd International Conference on Data Engineering Workshops (ICDEW)},
+  year      = {2026},
+  address   = {Montreal, QC, Canada},
+  month     = {May},
+  doi       = {10.1109/ICDEW71238.2026.00012},
+  publisher = {IEEE}
+}
+```
