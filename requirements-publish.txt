@@ -1,0 +1,24 @@
+# Publication-friendly UTF-8 requirements for the main PrivCI pipeline.
+# Install with: pip install -r requirements-publish.txt
+
+numpy>=2.3.2
+pandas>=2.3.2
+scipy>=1.16.1
+scikit-learn>=1.7.1
+PyYAML>=6.0.3
+networkx>=3.5
+matplotlib>=3.10.6
+seaborn>=0.13.2
+statsmodels>=0.14.5
+fairlearn>=0.12.0
+liac-arff>=2.5.0
+pgmpy>=1.0.0
+cvxopt>=1.3.2
+POT>=0.9.5
+torch>=2.8.0
+tqdm>=4.67.1
+tabulate>=0.9.0
+graphviz>=0.21
+
+# Required by the MST/MBI mechanisms used in this project.
+mbi @ git+https://github.com/ryan112358/mbi@88d70a73924610499a94c92a250a31802a6b3e33

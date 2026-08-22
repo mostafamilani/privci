@@ -1,0 +1,328 @@
+datasets:
+  adult:
+    NAME: adult
+    OUTCOME:
+    - income
+    PROTECTED:
+    - gender
+    INADMISSIBLE:
+    - marital-status
+    - age
+    ADMISSIBLE:
+    - occupation
+    - educational-num
+    - hours-per-week
+    DISCRETIZATION:
+      income: 2
+      gender: 2
+      marital-status: 7
+      occupation: 10
+      educational-num: 10
+      hours-per-week: 10
+      age: 10
+    FIDELITY:
+    - gender
+    - income
+    - occupation
+    - educational-num
+    - hours-per-week
+    - marital-status
+    - age
+    INDEPENDENCE:
+      X:
+      - income
+      Y:
+      - gender
+      GIVEN:
+      - occupation
+      - educational-num
+      - hours-per-week
+    ML:
+      inputs:
+      - gender
+      - occupation
+      - educational-num
+      - hours-per-week
+      - marital-status
+      - age
+      label: income
+      protected: gender
+  compas:
+    NAME: compas
+    OUTCOME:
+    - is_recid
+    PROTECTED:
+    - race
+    ADMISSIBLE: []
+    INADMISSIBLE:
+    - c_charge_degree
+    - age_cat
+    - priors_count
+    DISCRETIZATION:
+      is_recid: 2
+      race: 4
+      c_charge_degree: 4
+      age_cat: 4
+      priors_count: 6
+    FIDELITY:
+    - race
+    - is_recid
+    - c_charge_degree
+    - age_cat
+    - priors_count
+    INDEPENDENCE:
+      X:
+      - priors_count
+      Y:
+      - is_recid
+      GIVEN:
+      - race
+    ML:
+      inputs:
+      - race
+      - c_charge_degree
+      - age_cat
+      - priors_count
+      label: is_recid
+      protected: race
+  dutch:
+    NAME: dutch
+    OUTCOME:
+    - occupation
+    PROTECTED:
+    - sex
+    ADMISSIBLE:
+    - edu_level
+    INADMISSIBLE:
+    - economic_status
+    - cur_eco_activity
+    - household_position
+    - household_size
+    - age
+    - Marital_status
+    - country_birth
+    - citizenship
+    - prev_residence_place
+    DISCRETIZATION:
+      occupation: 8
+      sex: 2
+      edu_level: 6
+      economic_status: 6
+      cur_eco_activity: 6
+      household_position: 6
+      household_size: 6
+      age: 6
+      Marital_status: 6
+      country_birth: 6
+      citizenship: 6
+      prev_residence_place: 6
+    FIDELITY:
+    - sex
+    - occupation
+    - edu_level
+    - economic_status
+    - cur_eco_activity
+    - household_position
+    - household_size
+    - age
+    - Marital_status
+    - country_birth
+    - citizenship
+    - prev_residence_place
+    INDEPENDENCE:
+      X:
+      - economic_status
+      Y:
+      - cur_eco_activity
+      GIVEN:
+      - sex
+      - edu_level
+    ML:
+      inputs:
+      - sex
+      - edu_level
+      - economic_status
+      - cur_eco_activity
+      - household_position
+      - household_size
+      - age
+      - Marital_status
+      - country_birth
+      - citizenship
+      - prev_residence_place
+      label: occupation
+      protected: sex
+  german:
+    NAME: german
+    OUTCOME:
+    - Risk
+    PROTECTED:
+    - Sex
+    ADMISSIBLE:
+    - Duration
+    - Credit amount
+    INADMISSIBLE:
+    - Age
+    - Job
+    - Housing
+    - Saving accounts
+    - Checking account
+    - Purpose
+    DISCRETIZATION:
+      Risk: 2
+      Sex: 2
+      Duration: 4
+      Credit amount: 5
+      Age: 6
+      Job: 6
+      Housing: 4
+      Saving accounts: 4
+      Checking account: 4
+      Purpose: 6
+    FIDELITY:
+    - Sex
+    - Risk
+    - Duration
+    - Credit amount
+    - Age
+    - Job
+    - Housing
+    - Saving accounts
+    - Checking account
+    - Purpose
+    INDEPENDENCE:
+      X:
+      - Job
+      Y:
+      - Risk
+      GIVEN:
+      - Sex
+      - Age
+    ML:
+      inputs:
+      - Sex
+      - Duration
+      - Credit amount
+      - Age
+      - Job
+      - Housing
+      - Saving accounts
+      - Checking account
+      - Purpose
+      label: Risk
+      protected: Sex
+  law:
+    NAME: law
+    OUTCOME:
+    - pass_bar
+    PROTECTED:
+    - race
+    ADMISSIBLE:
+    - lsat
+    - ugpa
+    INADMISSIBLE:
+    - decile1b
+    - decile3
+    - zfygpa
+    - zgpa
+    - fulltime
+    - fam_inc
+    - male
+    - tier
+    DISCRETIZATION:
+      pass_bar: 2
+      race: 4
+      lsat: 10
+      ugpa: 10
+      decile1b: 10
+      decile3: 10
+      zfygpa: 10
+      zgpa: 10
+      fulltime: 2
+      fam_inc: 6
+      male: 2
+      tier: 4
+    FIDELITY:
+    - race
+    - pass_bar
+    - lsat
+    - ugpa
+    - decile1b
+    - decile3
+    - zfygpa
+    - zgpa
+    - fulltime
+    - fam_inc
+    - male
+    - tier
+    INDEPENDENCE:
+      X:
+      - pass_bar
+      Y:
+      - race
+      GIVEN:
+      - lsat
+      - ugpa
+    ML:
+      inputs:
+      - race
+      - lsat
+      - ugpa
+      - decile1b
+      - decile3
+      - zfygpa
+      - zgpa
+      - fulltime
+      - fam_inc
+      - male
+      - tier
+      label: pass_bar
+      protected: race
+general:
+  EVAL_DISTANCES:
+  - kl
+  - tvd
+  - w
+  DELTA: 1e-9
+  EPS:
+  - 0.1
+  - 0.5
+  - 1
+  METHOD:
+  - MST
+  - PreFairG
+  - PreFairE
+  - PrivCIR
+  - PrivCIG
+  CV: 5
+  ML_MODELS:
+  - lr
+methods:
+  MST:
+    enabled: true
+    out_folder: mst
+    out_prefix: results_mst
+  PrivCIG:
+    enabled: true
+    out_folder: privcig
+    out_prefix: results_privcig
+  PrivCIR:
+    enabled: true
+    out_folder: privcir
+    out_prefix: results_privcir
+    params:
+      degree:
+      - 250
+      cmi_values:
+      - 0.1
+      lambda_max_values:
+      - 0.0
+      - 1.0
+  PreFairG:
+    enabled: true
+    out_folder: prefair_g
+    out_prefix: results_prefair_g
+  PreFairE:
+    enabled: true
+    out_folder: prefair_e
+    out_prefix: results_prefair_e
