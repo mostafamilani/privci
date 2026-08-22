@@ -9,20 +9,20 @@ This repository contains the experimental pipeline for fairness-constrained diff
 
 ## Paper
 
-If you use this code, please cite the ICDE Workshop paper:
+If you use this code, please cite:
 
-**Structure Selection for Fairness-Constrained Differentially Private Data Synthesis**.
-
-A fill-in BibTeX template is provided below (replace placeholders with the final bibliographic fields):
+Naeim Ghahramanpour and Mostafa Milani. "Structure Selection for Fairness-Constrained Differentially Private Data Synthesis." In *2026 IEEE 42nd International Conference on Data Engineering Workshops (ICDEW)*, Montreal, QC, Canada, May 4-8, 2026. IEEE, 2026. DOI: 10.1109/ICDEW71238.2026.00012.
 
 ```bibtex
-@inproceedings{privci_icdew,
+@inproceedings{ghahramanpour2026privci,
+  author    = {Naeim Ghahramanpour and Mostafa Milani},
   title     = {Structure Selection for Fairness-Constrained Differentially Private Data Synthesis},
-  author    = {TODO: add authors},
-  booktitle = {IEEE International Conference on Data Engineering Workshops (ICDEW)},
-  year      = {TODO: add year},
-  pages     = {TODO: add pages},
-  doi       = {TODO: add DOI}
+  booktitle = {2026 IEEE 42nd International Conference on Data Engineering Workshops (ICDEW)},
+  year      = {2026},
+  address   = {Montreal, QC, Canada},
+  month     = {May},
+  doi       = {10.1109/ICDEW71238.2026.00012},
+  publisher = {IEEE}
 }
 ```
 
