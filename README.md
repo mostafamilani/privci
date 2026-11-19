@@ -1,5 +1,7 @@
 # PrivCI: Fairness-Constrained Differentially Private Data Synthesis
 
+> **Journal version (branch `journal`):** see [docs/JOURNAL_EXPERIMENTS.md](docs/JOURNAL_EXPERIMENTS.md) for the experiment plan and implementation guide.
+
 This repository contains the experimental pipeline for fairness-constrained differentially private synthetic data generation, including:
 
 - preprocessing and discretization
