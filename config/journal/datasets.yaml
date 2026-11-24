@@ -1,0 +1,111 @@
+datasets:
+  adult:
+    data_dir: data/adult
+    roles:
+      outcome: [income]
+      protected: [gender]
+      admissible: [occupation, educational-num, hours-per-week]
+    constraints:
+      - name: main
+        X: [gender]
+        Y: [income]
+        Z: [occupation, educational-num, hours-per-week]
+    ml:
+      inputs: [gender, occupation, educational-num, hours-per-week, marital-status, age]
+      label: income
+      protected: gender
+
+  compas:
+    data_dir: data/compas
+    roles:
+      outcome: [is_recid]
+      protected: [race]
+      admissible: []
+    constraints:
+      - name: main
+        X: [race]
+        Y: [is_recid]
+        Z: []
+    ml:
+      inputs: [race, c_charge_degree, age_cat, priors_count]
+      label: is_recid
+      protected: race
+
+  dutch:
+    data_dir: data/dutch
+    roles:
+      outcome: [occupation]
+      protected: [sex]
+      admissible: [edu_level]
+    constraints:
+      - name: main
+        X: [sex]
+        Y: [occupation]
+        Z: [edu_level]
+    ml:
+      inputs:
+        - sex
+        - edu_level
+        - economic_status
+        - cur_eco_activity
+        - household_position
+        - household_size
+        - age
+        - Marital_status
+        - country_birth
+        - citizenship
+        - prev_residence_place
+      label: occupation
+      protected: sex
+
+  german:
+    data_dir: data/german
+    roles:
+      outcome: [Risk]
+      protected: [Sex]
+      admissible: [Duration, Credit amount]
+    constraints:
+      - name: main
+        X: [Sex]
+        Y: [Risk]
+        Z: [Duration, Credit amount]
+    ml:
+      inputs:
+        - Sex
+        - Duration
+        - Credit amount
+        - Age
+        - Job
+        - Housing
+        - Saving accounts
+        - Checking account
+        - Purpose
+      label: Risk
+      protected: Sex
+
+  law:
+    data_dir: data/law
+    roles:
+      outcome: [pass_bar]
+      protected: [race]
+      admissible: [lsat, ugpa]
+    constraints:
+      - name: main
+        X: [race]
+        Y: [pass_bar]
+        Z: [lsat, ugpa]
+    ml:
+      inputs:
+        - race
+        - lsat
+        - ugpa
+        - decile1b
+        - decile3
+        - zfygpa
+        - zgpa
+        - fulltime
+        - fam_inc
+        - male
+        - tier
+      label: pass_bar
+      protected: race

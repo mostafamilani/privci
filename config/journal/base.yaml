@@ -1,0 +1,11 @@
+datasets_file: datasets.yaml
+
+experiment:
+  eps: [0.1, 0.5, 1.0, 5.0, 10.0]
+  delta: 1.0e-9
+  seeds: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+  folds: [1, 2, 3, 4, 5]
+  n_fracs: [0.1, 0.3, 1.0]
+  datasets: [adult, compas, dutch, german, law]
+
+output_dir: results/journal
