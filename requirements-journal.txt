@@ -1,0 +1,15 @@
+# Additional UTF-8 requirements for PrivCI journal experiments.
+# Install after requirements-publish.txt:
+#   pip install -r requirements-journal.txt
+
+DataSynthesizer
+pgmpy>=1.0.0
+xgboost
+pytest
+
+# Compatibility pins/dependencies for the legacy workshop pipeline
+# (resolved here without modifying requirements-publish.txt):
+# - pandas < 3.0 required by vendored ppgm/src/mbi/synthetic_data.py groupby.apply
+# - disjoint-set required by vendored src/privci/prefair
+pandas>=2.3.2,<3.0
+disjoint-set
