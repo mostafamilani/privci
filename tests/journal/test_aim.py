@@ -5,7 +5,8 @@ from __future__ import annotations
 import math
 from pathlib import Path
 
-from mbi import Dataset, Domain
+from mbi import Dataset, Domain, LinearMeasurement, estimation
+from mbi.clique_utils import maximal_subset
 import numpy as np
 import pandas as pd
 import pytest
@@ -245,11 +246,13 @@ def test_aim_and_privci_aim_ledger_budget_compliance(
         res.ledger.assert_within_budget()
         assert res.ledger.spent <= rho + 1e-12
 
-        # Verify every ledger entry cost matches exact zCDP formula
+        # Verify every ledger entry cost matches exact Bounded-DP zCDP formula
         for entry in res.ledger.entries:
             if entry.mechanism == "gaussian":
                 sigma = entry.params["sigma"]
-                assert math.isclose(entry.rho_cost, 0.5 / (sigma * sigma), rel_tol=1e-12)
+                sens = entry.params["sensitivity"]
+                assert math.isclose(sens, math.sqrt(2.0), rel_tol=1e-12)
+                assert math.isclose(entry.rho_cost, 1.0 / (sigma * sigma), rel_tol=1e-12)
             elif entry.mechanism == "exponential":
                 eps = entry.params["eps"]
                 assert math.isclose(entry.rho_cost, (eps * eps) / 8.0, rel_tol=1e-12)
@@ -259,6 +262,42 @@ def test_aim_and_privci_aim_ledger_budget_compliance(
     # Custom rounds too small for initial 1-way measurements must fail loudly
     with pytest.raises(ValueError, match="Initial"):
         PrivCIAIM(rounds=2).fit(ds, dom, [c], rho=0.5, seed=0)
+
+
+def test_aim_and_privci_aim_bounded_dp_em_sensitivity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """AIM and PrivCIAIM pass bounded-DP EM sensitivity 2.0 * max_weight."""
+    ds, dom = _make_proxy_correlated_dataset(n=300, seed=15)
+    c = CISpec(name="main", X=["S"], Y=["O"], Z=["A"])
+
+    orig_em = aim_module.exponential_mechanism
+    seen: list[tuple[float, float]] = []
+
+    def _spy_em(qualities, eps, sensitivity, rng):
+        seen.append((float(eps), float(sensitivity)))
+        return orig_em(qualities, eps, sensitivity, rng)
+
+    monkeypatch.setattr(aim_module, "exponential_mechanism", _spy_em)
+
+    # Custom weighted workload: compiled downward-closure max weight is 2.5 * 2 = 5.0 on ("S", "A").
+    custom_wl = [(("S", "A"), 2.5), (("O", "W"), 1.5)]
+    expected_max_w = max(aim_module.compile_workload(custom_wl, domain=dom).values())
+    assert math.isclose(expected_max_w, 2.5 * 2.0, rel_tol=1e-12)
+
+    for cls in (AIM, PrivCIAIM):
+        seen.clear()
+        cls(
+            workload=custom_wl,
+            rounds=8,
+            max_iters=60,
+            final_iters=60,
+        ).fit(ds, dom, [c], rho=1.0, seed=5)
+        assert len(seen) >= 1
+        assert all(
+            math.isclose(sens, 2.0 * expected_max_w, rel_tol=1e-12)
+            for _, sens in seen
+        )
 
 
 def test_aim_and_privci_aim_determinism_fixed_seed() -> None:
@@ -341,3 +380,65 @@ def test_aim_privci_aim_fast_yaml_smoke() -> None:
         for col in ds.domain.attrs:
             assert synth_df[col].min() >= 0
             assert synth_df[col].max() < ds.domain[col]
+
+
+def test_merge_duplicate_measurements_equivalence_and_guards() -> None:
+    """_merge_duplicate_measurements preserves order, skips custom queries, and matches mbi L2 MLE."""
+    dom = Domain(["A", "B", "C"], [2, 2, 2])
+    y_a1 = np.array([60.0, 40.0])
+    y_a2 = np.array([50.0, 50.0])
+    y_ab = np.array([30.0, 25.0, 20.0, 25.0])
+    custom_q = lambda f: f.datavector() * 1.0
+    m_custom = LinearMeasurement(np.array([10.0, 90.0]), ("A",), stddev=2.0, query=custom_q)
+    m_b = LinearMeasurement(np.array([55.0, 45.0]), ("B",), stddev=4.0)
+    m_c = LinearMeasurement(np.array([48.0, 52.0]), ("C",), stddev=4.0)
+
+    raw = [
+        LinearMeasurement(y_a1, ("A",), stddev=4.0),
+        m_custom,
+        m_b,
+        LinearMeasurement(y_a2, ("A",), stddev=2.0),
+        LinearMeasurement(y_ab, ("A", "B"), stddev=3.0),
+        m_c,
+    ]
+    merged = aim_module._merge_duplicate_measurements(raw)
+
+    # First-seen order preserved; custom query untouched; identical identity cliques merged
+    assert len(merged) == 5
+    assert [m.clique for m in merged] == [("A",), ("A",), ("B",), ("A", "B"), ("C",)]
+    assert merged[0].query == aim_module.Factor.datavector
+    assert merged[1] is m_custom
+
+    # Algebraically identical mbi solution vs unmerged mirror_descent
+    m_unmerged = estimation.mirror_descent(dom, raw, iters=500, callback_fn=lambda *_: None)
+    m_merged = aim_module._fit_mrf(dom, raw, iters=500)
+    p_unmerged = PGMModel(m_unmerged).marginal(dom.attrs)
+    p_merged = PGMModel(m_merged).marginal(dom.attrs)
+    assert np.allclose(p_unmerged, p_merged, atol=1e-6)
+
+    # Known-total clamp guard for extreme low-eps negative noisy sums
+    neg_raw = [
+        LinearMeasurement(np.array([-50.0, -40.0]), ("A",), stddev=10.0),
+        LinearMeasurement(np.array([-30.0, -20.0]), ("A",), stddev=10.0),
+    ]
+    m_neg = aim_module._fit_mrf(dom, neg_raw, iters=50)
+    assert float(m_neg.total) >= 1.0
+
+
+def test_aim_warm_start_clique_pruning_and_dense_d6_no_stall() -> None:
+    """Warm-start retains maximal_subset clique pruning and dense B4 d=6 completes quickly."""
+    from privci_j.benchmarks.synthetic import B4Spec, generate_b4_dataset
+
+    spec = B4Spec(a=0.0, b=0.0, c=0.0, m=1, k=2, d=6)
+    b4 = generate_b4_dataset(spec, n=10000, seed=0)
+    rho = eps_delta_to_rho(5.0, 1e-9)
+
+    res = AIM(degree=3, max_cells=10000, max_iters=500).fit(b4.train, b4.domain, [], rho, seed=0)
+    res.ledger.assert_within_budget()
+
+    raw_scopes = [tuple(s) for s in res.structure["scopes"]]
+    expected_maximal = set(maximal_subset(raw_scopes))
+    fitted_cliques = set(tuple(cl) for cl in res.model.est.cliques)
+    assert fitted_cliques == expected_maximal
+    assert len(fitted_cliques) < len(raw_scopes)
+    assert res.timings["fit"] < 30.0

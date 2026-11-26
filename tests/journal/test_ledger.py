@@ -24,6 +24,11 @@ def test_mechanism_charges_and_collection_views() -> None:
     e_gauss_sens = ledger.record_gaussian("sens2", sigma=2.0, sensitivity=2.0, count=1)
     assert math.isclose(e_gauss_sens.rho_cost, (2.0 ** 2) / (2.0 * 4.0), rel_tol=1e-12)
 
+    e_gauss_bounded = ledger.record_gaussian(
+        "bounded", sigma=2.0, sensitivity=math.sqrt(2.0), count=3
+    )
+    assert math.isclose(e_gauss_bounded.rho_cost, 3.0 / (2.0 ** 2), rel_tol=1e-12)
+
     e_exp = ledger.record_exponential("select_edge", eps=0.5, count=4)
     assert math.isclose(e_exp.rho_cost, 4.0 * (0.5 ** 2) / 8.0, rel_tol=1e-12)
 
@@ -33,10 +38,16 @@ def test_mechanism_charges_and_collection_views() -> None:
     e_post = ledger.record_post_processing("admission_filter")
     assert e_post.rho_cost == 0.0
 
-    expected_spent = e_gauss.rho_cost + e_gauss_sens.rho_cost + e_exp.rho_cost + e_pure.rho_cost
+    expected_spent = (
+        e_gauss.rho_cost
+        + e_gauss_sens.rho_cost
+        + e_gauss_bounded.rho_cost
+        + e_exp.rho_cost
+        + e_pure.rho_cost
+    )
     assert math.isclose(ledger.spent, expected_spent, rel_tol=1e-12)
     assert math.isclose(ledger.remaining, 5.0 - expected_spent, rel_tol=1e-12)
-    assert len(ledger) == 5
+    assert len(ledger) == 6
 
     tuples_iter = list(ledger)
     tuples_method = ledger.as_tuples()
@@ -44,6 +55,7 @@ def test_mechanism_charges_and_collection_views() -> None:
     assert tuples_method == [
         ("unary", e_gauss.rho_cost),
         ("sens2", e_gauss_sens.rho_cost),
+        ("bounded", e_gauss_bounded.rho_cost),
         ("select_edge", e_exp.rho_cost),
         ("privbayes_cpt", e_pure.rho_cost),
         ("admission_filter", 0.0),
@@ -53,7 +65,7 @@ def test_mechanism_charges_and_collection_views() -> None:
     payload = ledger.to_dict()
     encoded = json.dumps(payload)
     assert '"entries"' in encoded
-    assert len(json.loads(encoded)["entries"]) == 5
+    assert len(json.loads(encoded)["entries"]) == 6
 
 
 def test_budget_exceeded_is_atomic_and_tol_respected() -> None:
@@ -84,7 +96,12 @@ def test_eps_delta_conversion_and_validation() -> None:
 
     ledger = PrivacyLedger.from_eps_delta(eps, delta)
     assert math.isclose(ledger.budget, rho, rel_tol=1e-12)
+    assert math.isclose(ledger.tol, 1e-12, rel_tol=0.0, abs_tol=0.0)
+    with pytest.raises(AttributeError):
+        ledger.tol = 1e-9  # type: ignore[misc]
 
+    with pytest.raises(TypeError):
+        ledger.record_gaussian("missing_sens", sigma=1.0)  # type: ignore[call-arg]
     with pytest.raises(ValueError):
         PrivacyLedger(-0.1)
     with pytest.raises(ValueError):
@@ -92,6 +109,6 @@ def test_eps_delta_conversion_and_validation() -> None:
     with pytest.raises(ValueError):
         ledger.charge("bad_nan", float("nan"))
     with pytest.raises(ValueError):
-        ledger.record_gaussian("bad_sig", sigma=0.0)
+        ledger.record_gaussian("bad_sig", sigma=0.0, sensitivity=math.sqrt(2.0))
     with pytest.raises(ValueError):
         ledger.record_exponential("bad_eps", eps=-0.1)

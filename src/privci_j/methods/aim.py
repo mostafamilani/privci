@@ -10,10 +10,13 @@ from typing import Any, Iterable, Literal, Mapping, Sequence
 from mbi import (
     Dataset,
     Domain,
+    Factor,
     LinearMeasurement,
     MarkovRandomField,
     estimation,
     junction_tree,
+    marginal_loss,
+    marginal_oracles,
 )
 import numpy as np
 import pandas as pd
@@ -268,6 +271,75 @@ def filter_candidates(
     return filtered, n_rejected_ci
 
 
+def _merge_duplicate_measurements(
+    measurements: Sequence[LinearMeasurement],
+) -> list[LinearMeasurement]:
+    """Losslessly merge repeated identity-query L2 measurements on identical cliques.
+
+    Pure DP post-processing (0 privacy cost). Preserves deterministic first-seen
+    order and passes custom-query measurements through untouched. Uses 1/stddev
+    weighting so the resulting ``mbi`` L2 objective ``||mu - y||^2 / (2 * stddev)``
+    and its gradient are algebraically identical to summing the unmerged terms.
+    """
+    ordered_entries: list[tuple[str, Any]] = []
+    id_groups: dict[tuple[str, ...], list[LinearMeasurement]] = {}
+
+    for m in measurements:
+        if m.query == Factor.datavector:
+            cl = tuple(m.clique)
+            if cl not in id_groups:
+                id_groups[cl] = []
+                ordered_entries.append(("id", cl))
+            id_groups[cl].append(m)
+        else:
+            ordered_entries.append(("custom", m))
+
+    merged: list[LinearMeasurement] = []
+    for kind, payload in ordered_entries:
+        if kind == "custom":
+            merged.append(payload)
+            continue
+        group = id_groups[payload]
+        if len(group) == 1:
+            merged.append(group[0])
+            continue
+        sigmas = [float(m.stddev) for m in group]
+        if any(not math.isfinite(s) or s <= 0.0 for s in sigmas):
+            raise ValueError(f"Measurement stddev must be finite and > 0, got {sigmas!r}.")
+        weights = np.array([1.0 / s for s in sigmas], dtype=np.float64)
+        total_weight = float(np.sum(weights))
+        eff_std = 1.0 / total_weight
+        ys = np.stack([np.asarray(m.noisy_measurement, dtype=np.float64) for m in group], axis=0)
+        y_bar = np.tensordot(weights / total_weight, ys, axes=(0, 0))
+        merged.append(LinearMeasurement(y_bar, payload, stddev=eff_std))
+    return merged
+
+
+def _fit_mrf(
+    domain: Domain,
+    measurements: Sequence[LinearMeasurement],
+    *,
+    iters: int,
+    potentials: Any = None,
+) -> MarkovRandomField:
+    """Fit an MRF via mirror_descent while preserving clique pruning and skipping unused Lipschitz work."""
+    raw_list = list(measurements)
+    known_total = max(1.0, float(estimation.minimum_variance_unbiased_total(raw_list)))
+    merged = _merge_duplicate_measurements(raw_list)
+    loss_fn = marginal_loss.from_linear_measurements(merged, domain=None)
+    if potentials is not None and tuple(potentials.cliques) != tuple(loss_fn.cliques):
+        potentials = potentials.expand(loss_fn.cliques)
+    return estimation.mirror_descent(
+        domain,
+        loss_fn,
+        known_total=known_total,
+        potentials=potentials,
+        marginal_oracle=marginal_oracles.message_passing_stable,
+        iters=iters,
+        callback_fn=lambda *_: None,
+    )
+
+
 class AIM(Synthesizer):
     """Unconstrained AIM synthesizer (McKenna et al., PVLDB 2022) on mbi 1.0.0.
 
@@ -386,11 +458,11 @@ class AIM(Synthesizer):
                 committed_init.append(cl)
 
         rounds = self.rounds if self.rounds is not None else 16 * len(dom.attrs)
-        sigma = math.sqrt(float(rounds) / (2.0 * 0.9 * rho_budget))
+        sigma = math.sqrt(float(rounds) / (0.9 * rho_budget))
         eps = math.sqrt(8.0 * 0.1 * rho_budget / float(rounds))
 
-        init_rho = float(len(init_cliques)) * 0.5 / (sigma * sigma)
-        if init_rho > rho_budget + ledger._tol:
+        init_rho = float(len(init_cliques)) / (sigma * sigma)
+        if init_rho > rho_budget + ledger.tol:
             raise ValueError(
                 f"Initial {len(init_cliques)} measurements require rho={init_rho:.6g} "
                 f"> budget {rho_budget:.6g}; increase rounds (currently {rounds})."
@@ -403,18 +475,17 @@ class AIM(Synthesizer):
             ledger.record_gaussian(
                 f"init_measure_{'_'.join(cl)}",
                 sigma,
-                sensitivity=1.0,
+                sensitivity=math.sqrt(2.0),
                 count=1,
             )
             measurements.append(LinearMeasurement(y, cl, stddev=sigma))
 
         t_fit_start = time.perf_counter()
-        # Do not pass private len(ds.df) as known_total; mbi estimates total from 1-way counts.
-        model = estimation.mirror_descent(
+        # Under bounded DP N is public; _fit_mrf estimates known_total from noisy 1-way counts (0 DP cost post-processing).
+        model = _fit_mrf(
             dom,
             measurements,
             iters=self.max_iters,
-            callback_fn=lambda *_: None,
         )
         fit_time = time.perf_counter() - t_fit_start
 
@@ -441,14 +512,14 @@ class AIM(Synthesizer):
                 stopped_early_reason = "budget_exhausted"
                 break
 
-            rho_round = (eps * eps) / 8.0 + 0.5 / (sigma * sigma)
+            rho_round = (eps * eps) / 8.0 + 1.0 / (sigma * sigma)
             if remaining < 2.0 * rho_round:
                 # Clamp final round safely within remaining zCDP budget.
                 rem_safe = remaining * (1.0 - 1e-12)
-                sigma = math.sqrt(1.0 / (2.0 * 0.9 * rem_safe))
+                sigma = math.sqrt(1.0 / (0.9 * rem_safe))
                 eps = math.sqrt(8.0 * 0.1 * rem_safe)
                 terminate = True
-                projected_rho = ledger.spent + (eps * eps) / 8.0 + 0.5 / (sigma * sigma)
+                projected_rho = ledger.spent + (eps * eps) / 8.0 + 1.0 / (sigma * sigma)
             else:
                 projected_rho = ledger.spent + rho_round
 
@@ -472,20 +543,22 @@ class AIM(Synthesizer):
 
             t_sel = time.perf_counter()
             errors: dict[tuple[str, ...], float] = {}
-            max_sens = 0.0
+            max_weight = 0.0
             for cand, wgt in small_candidates.items():
                 bias = math.sqrt(2.0 / math.pi) * sigma * float(dom.size(cand))
                 xest = np.asarray(model.project(cand).datavector(), dtype=np.float64)
                 l1_err = float(np.linalg.norm(answers[cand] - xest, 1))
                 errors[cand] = float(wgt) * (l1_err - bias)
-                max_sens = max(max_sens, abs(float(wgt)))
+                max_weight = max(max_weight, abs(float(wgt)))
 
-            if max_sens <= 0.0:
+            if max_weight <= 0.0:
                 raise ValueError(
                     "All admissible candidate weights are zero; cannot run Exponential Mechanism."
                 )
 
-            cl = exponential_mechanism(errors, eps, max_sens, seed_state.np_rng)
+            cl = exponential_mechanism(
+                errors, eps, 2.0 * max_weight, seed_state.np_rng
+            )
             ledger.record_exponential(f"round_{t}_select", eps, count=1)
             select_time += time.perf_counter() - t_sel
 
@@ -496,21 +569,20 @@ class AIM(Synthesizer):
             n_cells = int(dom.size(cl))
             x = answers[cl]
             y = x + seed_state.np_rng.normal(0.0, sigma, size=n_cells)
-            ledger.record_gaussian(f"round_{t}_measure", sigma, sensitivity=1.0, count=1)
+            ledger.record_gaussian(
+                f"round_{t}_measure", sigma, sensitivity=math.sqrt(2.0), count=1
+            )
             measurements.append(LinearMeasurement(y, cl, stddev=sigma))
             round_scopes.append(cl)
             measure_time += time.perf_counter() - t_meas
 
             t_refit = time.perf_counter()
             z = np.asarray(model.project(cl).datavector(), dtype=np.float64)
-            pcliques = list(dict.fromkeys(m.clique for m in measurements))
-            potentials = model.potentials.expand(pcliques)
-            model = estimation.mirror_descent(
+            model = _fit_mrf(
                 dom,
                 measurements,
                 iters=self.max_iters,
-                potentials=potentials,
-                callback_fn=lambda *_: None,
+                potentials=model.potentials,
             )
             w = np.asarray(model.project(cl).datavector(), dtype=np.float64)
             fit_time += time.perf_counter() - t_refit
@@ -523,12 +595,11 @@ class AIM(Synthesizer):
         polish_iters = self.max_iters if self.final_iters is None else self.final_iters
         if polish_iters > 0:
             t_polish = time.perf_counter()
-            model = estimation.mirror_descent(
+            model = _fit_mrf(
                 dom,
                 measurements,
                 iters=polish_iters,
                 potentials=model.potentials,
-                callback_fn=lambda *_: None,
             )
             fit_time += time.perf_counter() - t_polish
 

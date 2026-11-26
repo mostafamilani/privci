@@ -170,15 +170,17 @@ class MST(Synthesizer):
         rho_sel = rho_safe * self.budget_split[1]
         rho_2 = rho_safe * self.budget_split[2]
 
-        # Phase 1: 1-way Gaussian measurements (budget: rho_1)
+        # Phase 1: 1-way Gaussian measurements (budget: rho_1, bounded DP delta_2 = sqrt(2))
         t_init_start = time.perf_counter()
         d = len(attrs)
-        sigma_1 = math.sqrt(float(d) / (2.0 * rho_1))
+        sigma_1 = math.sqrt(float(d) / rho_1)
         log1: list[LinearMeasurement] = []
         for cl in unary_cliques:
             x = np.asarray(ds.project(cl).datavector(), dtype=np.float64)
             y = x + seed_state.np_rng.normal(0.0, sigma_1, size=x.size)
-            ledger.record_gaussian(f"unary_{cl[0]}", sigma_1, sensitivity=1.0, count=1)
+            ledger.record_gaussian(
+                f"unary_{cl[0]}", sigma_1, sensitivity=math.sqrt(2.0), count=1
+            )
             log1.append(LinearMeasurement(y, cl, stddev=sigma_1))
 
         # Estimate dp_total from uncompressed 1-way measurements (post-processing, 0 cost).
@@ -262,7 +264,7 @@ class MST(Synthesizer):
             chosen = exponential_mechanism(
                 cand_scores,
                 eps_step,
-                1.0,
+                2.0,
                 seed_state.np_rng,
             )
             ledger.record_exponential(f"select_edge_{step}", eps_step, count=1)
@@ -279,12 +281,14 @@ class MST(Synthesizer):
         t_meas_start = time.perf_counter()
         log2: list[LinearMeasurement] = []
         if selected_edges:
-            sigma_2 = math.sqrt(float(len(selected_edges)) / (2.0 * rho_2))
+            sigma_2 = math.sqrt(float(len(selected_edges)) / rho_2)
             for u, v in selected_edges:
                 cl = (u, v)
                 x = np.asarray(data_c.project(cl).datavector(), dtype=np.float64)
                 y = x + seed_state.np_rng.normal(0.0, sigma_2, size=x.size)
-                ledger.record_gaussian(f"pair_{u}_{v}", sigma_2, sensitivity=1.0, count=1)
+                ledger.record_gaussian(
+                    f"pair_{u}_{v}", sigma_2, sensitivity=math.sqrt(2.0), count=1
+                )
                 log2.append(LinearMeasurement(y, cl, stddev=sigma_2))
         measure_time = time.perf_counter() - t_meas_start
 

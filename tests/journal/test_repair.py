@@ -150,12 +150,22 @@ def test_sequential_repair_multi_ci() -> None:
     assert list(out_opt.columns) == list(df.columns)
     assert len(logs_opt) == 4
     assert [entry["constraint"] for entry in logs_opt] == ["c1", "c2", "c1", "c2"]
+    for entry in logs_opt:
+        assert math.isfinite(entry["post_repair_cmi"]) and entry["post_repair_cmi"] >= 0.0
+        assert set(entry["residual_cmi"].keys()) == {"c1", "c2"}
+        assert all(math.isfinite(v) and v >= 0.0 for v in entry["residual_cmi"].values())
+        assert entry["post_repair_cmi"] == entry["residual_cmi"][entry["constraint"]]
 
     out_dec, logs_dec = sequential_repair_table(
         df, [c1, c2], method="decouple", cycles=1, seed=9
     )
     assert len(out_dec) == n
     assert len(logs_dec) == 2
+    for entry in logs_dec:
+        assert math.isfinite(entry["post_repair_cmi"]) and entry["post_repair_cmi"] >= 0.0
+        assert set(entry["residual_cmi"].keys()) == {"c1", "c2"}
+        assert all(math.isfinite(v) and v >= 0.0 for v in entry["residual_cmi"].values())
+        assert entry["post_repair_cmi"] == entry["residual_cmi"][entry["constraint"]]
 
 
 def test_post_repair_synthesizer_wrapper_zero_privacy_cost() -> None:

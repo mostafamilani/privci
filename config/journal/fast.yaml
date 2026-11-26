@@ -8,4 +8,122 @@ experiment:
   n_fracs: [1.0]
   datasets: [adult, compas]
 
+e2:
+  methods:
+    - privci_aim
+    - aim+repair
+    - aim+decouple
+    - privci_mst
+    - mst+repair
+    - mst+decouple
+    - aim
+    - mst
+  eps: [0.5, 5.0]
+  delta: 1.0e-9
+  seeds: [0, 1, 2]
+  n_list: [1000, 10000]
+  scenarios:
+    - {a: 0.0, b: 0.0, c: 0.0, m: 1, k: 2, d: 6}
+    - {a: 0.4, b: 0.4, c: 0.0, m: 1, k: 2, d: 6}
+    - {a: 0.8, b: 0.8, c: 0.0, m: 1, k: 2, d: 6}
+  aim:
+    degree: 3
+    max_cells: 10000
+    max_iters: 500
+  mst:
+    md_iters_select: 1000
+    md_iters_final: 5000
+  privbayes:
+    degree: 2
+    noise_mechanism: gaussian
+  privcir:
+    md_iters_select: 1000
+    pmd_iters: 1000
+    cmi_ratio: 0.1
+    degree: 250
+    lambda_max: 1.0
+  track_memory: true
+
+e3:
+  methods:
+    - privci_mst
+    - mst+repair
+    - mst+decouple
+    - mst
+    - privci_aim
+    - aim+repair
+    - aim+decouple
+    - aim
+    - privci_privbayes
+    - privbayes+repair
+    - privbayes+decouple
+    - privbayes
+    - privcir
+    - prefair_g
+  datasets: [adult, compas]
+  folds: [1]
+  n_fracs: [0.3, 1.0]
+  eps: [0.5, 5.0]
+  delta: 1.0e-9
+  seeds: [0, 1, 2]
+  classifiers: [lr, xgb]
+  track_memory: true
+  aim:
+    degree: 3
+    degree_by_dim:
+      10: 2
+    max_cells: 10000
+    max_iters: 500
+  mst:
+    md_iters_select: 1000
+    md_iters_final: 5000
+  privbayes:
+    degree: 2
+    noise_mechanism: gaussian
+  privcir:
+    md_iters_select: 1000
+    pmd_iters: 3000
+    cmi_ratio: 0.1
+    degree: 250
+    lambda_max: 1.0
+
+e4:
+  methods:
+    - privci_mst
+    - privci_aim
+    - privci_aim_direct_only
+    - privci_aim_triangulated
+    - privci_privbayes
+    - privci_privbayes_moral
+    - prefair_g
+    - mst
+    - aim
+    - privbayes
+    - privcir
+  datasets: [adult, compas]
+  folds: [1]
+  eps: [0.5, 5.0]
+  delta: 1.0e-9
+  seeds: [0, 1, 2]
+  n_floor_sims: 50
+  track_memory: true
+  aim:
+    degree: 3
+    degree_by_dim:
+      10: 2
+    max_cells: 10000
+    max_iters: 500
+  mst:
+    md_iters_select: 1000
+    md_iters_final: 5000
+  privbayes:
+    degree: 2
+    noise_mechanism: gaussian
+  privcir:
+    md_iters_select: 1000
+    pmd_iters: 3000
+    cmi_ratio: 0.1
+    degree: 250
+    lambda_max: 1.0
+
 output_dir: results/journal

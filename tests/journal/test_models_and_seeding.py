@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import random
+import warnings
 
 import jax
 import mbi
@@ -258,3 +259,20 @@ def test_deterministic_seeding_across_all_generators() -> None:
     assert np.array_equal(run1[4], run2[4])
     assert run1[5] == run2[5]
     assert run1[0] != run3[0]
+
+
+def test_pgm_model_sample_silences_mbi_groupby_future_warning() -> None:
+    """PGMModel.sample() suppresses the harmless FutureWarning from mbi.markov_random_field."""
+    df, dom_dict = _make_correlated_dataset(n=200, seed=11)
+    est = _fit_installed_mbi(df, dom_dict, [("S", "A"), ("A", "O"), ("S", "W")])
+    model = PGMModel(est)
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        sampled = model.sample(50, method="sample")
+
+    assert len(sampled) == 50
+    future_msgs = [
+        str(w.message) for w in caught if issubclass(w.category, FutureWarning)
+    ]
+    assert not any("DataFrameGroupBy.apply" in msg for msg in future_msgs)

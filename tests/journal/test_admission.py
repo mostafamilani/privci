@@ -132,6 +132,42 @@ def test_multi_sep_index_batch_and_atomicity() -> None:
     assert set(multi.side_assignments().keys()) == {"c1", "c2"}
 
 
+def test_multi_sep_index_generator_safety() -> None:
+    """One-shot iterators/generators must not exhaust on the first constraint and skip the rest."""
+    attrs = ["S", "O", "A", "W"]
+    # c1 admits ("W", "O") (W is free), while c2 forbids ("W", "O") (W in X, O in Y).
+    c1 = CISpec(name="c1", X=["S"], Y=["O"], Z=["A"])
+    c2 = CISpec(name="c2", X=["W"], Y=["O"], Z=["A"])
+    multi = MultiSepIndex(attrs, [c1, c2])
+
+    # Generator targeting ("W", "O"): c1 admits, c2 MUST reject
+    gen_admit = (col for col in ("W", "O"))
+    assert multi.admits(gen_admit) is False
+
+    gen_commit = (col for col in ("W", "O"))
+    with pytest.raises(ValueError, match="inadmissible"):
+        multi.commit(gen_commit)
+
+    # Generator for an admissible scope commits across all constraints
+    multi.commit((col for col in ("S", "W")))
+    assert multi.side_assignments()["c1"]["W"] == "L"
+    assert multi.admits(("W", "O")) is False
+
+    # admits_batch with generator scopes
+    assert (
+        multi.admits_batch([(col for col in ("S", "A")), (col for col in ("W", "O"))])
+        is False
+    )
+
+    # Bare strings must raise TypeError
+    with pytest.raises(TypeError):
+        multi.admits("SO")
+    with pytest.raises(TypeError):
+        multi.commit("SO")
+    with pytest.raises(TypeError):
+        multi.admits_batch(["SO"])
+
+
 def test_dsep_index_matches_pgmpy_on_2000_dags() -> None:
     """E0.2: Compare DSepIndex against pgmpy DAG.is_dconnected on 2,000 random DAGs."""
     rng = random.Random(202602)

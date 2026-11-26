@@ -136,12 +136,20 @@ class MultiSepIndex:
 
     def admits(self, scope: Iterable[str]) -> bool:
         """Return True iff every constraint index admits scope."""
+        if isinstance(scope, (str, bytes)):
+            raise TypeError(f"Scope must be an iterable of attribute names, not {scope!r}.")
+        scope = tuple(scope)
         return all(idx.admits(scope) for idx in self._indices)
 
     def admits_batch(self, scopes: Sequence[Iterable[str]]) -> bool:
         """Return True iff committing all scopes sequentially keeps every constraint satisfied."""
         clone = self.copy()
-        for scope in scopes:
+        for raw_scope in scopes:
+            if isinstance(raw_scope, (str, bytes)):
+                raise TypeError(
+                    f"Scope must be an iterable of attribute names, not {raw_scope!r}."
+                )
+            scope = tuple(raw_scope)
             if not clone.admits(scope):
                 return False
             clone.commit(scope)
@@ -149,8 +157,11 @@ class MultiSepIndex:
 
     def commit(self, scope: Iterable[str]) -> None:
         """Atomically commit scope to every constraint index (or raise ValueError)."""
+        if isinstance(scope, (str, bytes)):
+            raise TypeError(f"Scope must be an iterable of attribute names, not {scope!r}.")
+        scope = tuple(scope)
         if not self.admits(scope):
-            raise ValueError(f"Scope {tuple(scope)!r} is inadmissible for at least one constraint.")
+            raise ValueError(f"Scope {scope!r} is inadmissible for at least one constraint.")
         for idx in self._indices:
             idx.commit(scope)
 

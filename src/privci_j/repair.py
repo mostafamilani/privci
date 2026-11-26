@@ -13,7 +13,7 @@ import pandas as pd
 from privci_j.constraints import CISpec, validate_constraints
 from privci_j.methods.base import FitResult, Synthesizer
 from privci_j.metrics.theory import compute_best_split
-from privci_j.models import ArrayModel, ProbModel, _normalize_domain
+from privci_j.models import ArrayModel, ProbModel, _normalize_domain, empirical_cmi
 
 
 @dataclass(frozen=True)
@@ -349,19 +349,18 @@ def sequential_repair_table(
             cur = cur.iloc[idx].reset_index(drop=True)
         return cur, []
 
+    dom_norm = _normalize_domain(domain) if domain is not None else None
     logs: list[dict[str, Any]] = []
     for cycle in range(1, cycles + 1):
         for c in constraints:
             if method == "optimal":
                 cur, stats = optimal_repair_table(cur, c, n=n, rng=gen)
-                logs.append(
-                    {
-                        "cycle": cycle,
-                        "constraint": c.name,
-                        "method": "optimal",
-                        **stats.to_dict(),
-                    }
-                )
+                entry: dict[str, Any] = {
+                    "cycle": cycle,
+                    "constraint": c.name,
+                    "method": "optimal",
+                    **stats.to_dict(),
+                }
             else:
                 if n is not None and len(cur) != int(n) and cycle == 1 and c is constraints[0]:
                     idx = gen.integers(0, len(cur), size=int(n))
@@ -370,14 +369,19 @@ def sequential_repair_table(
                 cur = simple_decouple_table(
                     cur, c, side=side_c, domain=domain, rng=gen
                 )
-                logs.append(
-                    {
-                        "cycle": cycle,
-                        "constraint": c.name,
-                        "method": "decouple",
-                        "n_rows": len(cur),
-                    }
-                )
+                entry = {
+                    "cycle": cycle,
+                    "constraint": c.name,
+                    "method": "decouple",
+                    "n_rows": len(cur),
+                }
+            residual_cmi = {
+                c_eval.name: float(empirical_cmi(cur, c_eval, dom_norm))
+                for c_eval in constraints
+            }
+            entry["post_repair_cmi"] = residual_cmi[c.name]
+            entry["residual_cmi"] = residual_cmi
+            logs.append(entry)
 
     return cur, logs
 

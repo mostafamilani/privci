@@ -11,6 +11,14 @@ from privci_j.methods.aim import (
 )
 from privci_j.methods.base import FitResult, Synthesizer
 from privci_j.methods.mst import MST, PrivCIMST, compress_domain
+from privci_j.methods.prefair import PreFairG
+from privci_j.methods.privbayes import (
+    PrivBayes,
+    PrivCIPrivBayes,
+    empirical_mi_parent_set,
+    mi_sensitivity,
+)
+from privci_j.methods.privcir import PrivCIR
 from privci_j.methods.references import (
     ChowLiu,
     ChowLiuCI,
@@ -24,15 +32,21 @@ __all__ = [
     "ChowLiuCI",
     "FitResult",
     "MST",
+    "PreFairG",
+    "PrivBayes",
     "PrivCIAIM",
     "PrivCIMST",
+    "PrivCIPrivBayes",
+    "PrivCIR",
     "Synthesizer",
     "TreeModel",
     "compile_workload",
     "compress_domain",
     "default_workload",
     "downward_closure",
+    "empirical_mi_parent_set",
     "exponential_mechanism",
     "filter_candidates",
+    "mi_sensitivity",
     "pairwise_mi_matrix",
 ]

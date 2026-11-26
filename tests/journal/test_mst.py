@@ -14,6 +14,7 @@ from privci_j.admission import brute_force_separates
 from privci_j.constraints import CISpec, load_constraints, load_journal_config
 from privci_j.ledger import eps_delta_to_rho
 from privci_j.methods import MST, PrivCIMST, compress_domain
+from privci_j.methods import mst as mst_module
 from privci_j.models import PGMModel, exact_model_cmi
 
 
@@ -160,6 +161,38 @@ def test_mst_and_privci_mst_ledger_budget_compliance(rho: float) -> None:
 
         comp_entries = [e for e in res.ledger.entries if e.operation == "compress_domain"]
         assert len(comp_entries) == 1 and comp_entries[0].rho_cost == 0.0
+
+        for entry in res.ledger.entries:
+            if entry.mechanism == "gaussian":
+                sigma = entry.params["sigma"]
+                sens = entry.params["sensitivity"]
+                assert math.isclose(sens, math.sqrt(2.0), rel_tol=1e-12)
+                assert math.isclose(entry.rho_cost, 1.0 / (sigma * sigma), rel_tol=1e-12)
+            elif entry.mechanism == "exponential":
+                eps = entry.params["eps"]
+                assert math.isclose(entry.rho_cost, (eps * eps) / 8.0, rel_tol=1e-12)
+
+
+def test_mst_and_privci_mst_bounded_dp_em_sensitivity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """MST and PrivCIMST pass bounded-DP L1 sensitivity 2.0 to exponential_mechanism."""
+    ds, dom = _make_proxy_dataset(n=300, seed=13)
+    c = CISpec(name="main", X=["S"], Y=["O"], Z=["A"])
+
+    orig_em = mst_module.exponential_mechanism
+    seen_sens: list[float] = []
+
+    def _spy_em(qualities, eps, sensitivity, rng):
+        seen_sens.append(float(sensitivity))
+        return orig_em(qualities, eps, sensitivity, rng)
+
+    monkeypatch.setattr(mst_module, "exponential_mechanism", _spy_em)
+    for cls in (MST, PrivCIMST):
+        seen_sens.clear()
+        cls(md_iters_select=80, md_iters_final=120).fit(ds, dom, [c], rho=1.0, seed=3)
+        assert len(seen_sens) >= 1
+        assert all(math.isclose(s, 2.0, rel_tol=1e-12) for s in seen_sens)
 
 
 def test_mst_and_privci_mst_determinism_fixed_seed() -> None:

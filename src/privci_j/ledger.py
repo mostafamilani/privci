@@ -82,6 +82,10 @@ class PrivacyLedger:
         return max(0.0, self._budget - self._spent)
 
     @property
+    def tol(self) -> float:
+        return self._tol
+
+    @property
     def entries(self) -> tuple[LedgerEntry, ...]:
         return tuple(self._entries)
 
@@ -134,7 +138,7 @@ class PrivacyLedger:
         operation: str,
         sigma: float,
         *,
-        sensitivity: float = 1.0,
+        sensitivity: float,
         count: int = 1,
     ) -> LedgerEntry:
         """Charge Gaussian mechanism: count * sensitivity^2 / (2 * sigma^2)."""

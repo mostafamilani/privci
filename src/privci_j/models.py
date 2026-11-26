@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from collections import deque
 import inspect
 import math
 from typing import Any, Callable, Mapping, Protocol, Sequence, runtime_checkable
+import warnings
 
 from mbi import Domain
 import numpy as np
@@ -154,10 +156,17 @@ class PGMModel:
         if n <= 0:
             raise ValueError(f"n must be > 0, got {n}.")
         sig = inspect.signature(self.est.synthetic_data)
-        if "method" in sig.parameters:
-            synth = self.est.synthetic_data(rows=int(n), method=method)
-        else:
-            synth = self.est.synthetic_data(rows=int(n))
+        with warnings.catch_warnings():
+            warnings.filterwarnings(
+                "ignore",
+                message=r".*DataFrameGroupBy\.apply operated on the grouping columns.*",
+                category=FutureWarning,
+                module=r"mbi\.markov_random_field",
+            )
+            if "method" in sig.parameters:
+                synth = self.est.synthetic_data(rows=int(n), method=method)
+            else:
+                synth = self.est.synthetic_data(rows=int(n))
 
         if undo_compress_fn is not None:
             synth = undo_compress_fn(synth)
@@ -227,6 +236,305 @@ class ArrayModel:
         coords = np.unravel_index(idx, self._domain.shape)
         data = {attr: coords[i] for i, attr in enumerate(self._domain.attrs)}
         return pd.DataFrame(data)
+
+
+def _multiply_factors_np(
+    factors: Sequence[tuple[tuple[str, ...], np.ndarray]],
+    target_scope: tuple[str, ...] | None = None,
+) -> tuple[tuple[str, ...], np.ndarray]:
+    """Multiply discrete numpy factors over their union (or target) scope."""
+    if not factors:
+        return (), np.array(1.0, dtype=np.float64)
+
+    if target_scope is None:
+        ordered: list[str] = []
+        seen: set[str] = set()
+        for scope, _ in factors:
+            for attr in scope:
+                if attr not in seen:
+                    seen.add(attr)
+                    ordered.append(attr)
+        out_scope = tuple(ordered)
+    else:
+        out_scope = tuple(target_scope)
+
+    if len(out_scope) == 0:
+        prod = 1.0
+        for _, arr in factors:
+            prod *= float(arr)
+        return (), np.array(prod, dtype=np.float64)
+
+    pos = {attr: i for i, attr in enumerate(out_scope)}
+    result: np.ndarray | None = None
+    ndim = len(out_scope)
+
+    for scope, arr in factors:
+        if len(scope) == 0:
+            val = float(arr)
+            result = np.array(val, dtype=np.float64) if result is None else result * val
+            continue
+        perm = sorted(range(len(scope)), key=lambda k: pos[scope[k]])
+        arr_t = np.transpose(arr, perm) if perm != list(range(len(scope))) else arr
+        sorted_scope = [scope[k] for k in perm]
+        shape = [1] * ndim
+        for attr, size in zip(sorted_scope, arr_t.shape):
+            shape[pos[attr]] = size
+        reshaped = arr_t.reshape(shape)
+        result = reshaped.copy() if result is None else result * reshaped
+
+    assert result is not None
+    return out_scope, result
+
+
+class BNModel:
+    """Exact discrete Bayesian-network ProbModel with variable-elimination marginals and ancestral sampling."""
+
+    def __init__(
+        self,
+        domain: Domain | Mapping[str, int],
+        parents: Mapping[str, Sequence[str]],
+        cpts: Mapping[str, np.ndarray],
+        *,
+        order: Sequence[str] | None = None,
+    ) -> None:
+        self._domain = _normalize_domain(domain)
+        attrs = tuple(self._domain.attrs)
+        attr_set = set(attrs)
+        attr_index = {a: i for i, a in enumerate(attrs)}
+
+        extra_p = [k for k in parents if str(k) not in attr_set]
+        if extra_p:
+            raise ValueError(f"Unknown attribute(s) in parents: {extra_p}.")
+        extra_c = [k for k in cpts if str(k) not in attr_set]
+        if extra_c:
+            raise ValueError(f"Unknown attribute(s) in cpts: {extra_c}.")
+        missing_p = [a for a in attrs if a not in parents]
+        if missing_p:
+            raise ValueError(f"Missing parent entry for attribute(s): {missing_p}.")
+        missing_c = [a for a in attrs if a not in cpts]
+        if missing_c:
+            raise ValueError(f"Missing CPT entry for attribute(s): {missing_c}.")
+
+        norm_parents: dict[str, tuple[str, ...]] = {}
+        children: dict[str, list[str]] = {a: [] for a in attrs}
+        indeg: dict[str, int] = {}
+        for a in attrs:
+            raw_pa = parents[a]
+            if isinstance(raw_pa, (str, bytes)):
+                raise TypeError(f"parents[{a!r}] must be a sequence of attribute names.")
+            pa_t = tuple(str(p) for p in raw_pa)
+            if len(pa_t) != len(set(pa_t)):
+                raise ValueError(f"Duplicate parents for '{a}': {pa_t}.")
+            if a in pa_t:
+                raise ValueError(f"Self-loop parent on '{a}' is not allowed.")
+            unknown_pa = [p for p in pa_t if p not in attr_set]
+            if unknown_pa:
+                raise ValueError(f"Unknown parent(s) {unknown_pa} for '{a}'.")
+            norm_parents[a] = pa_t
+            indeg[a] = len(pa_t)
+            for p in pa_t:
+                children[p].append(a)
+
+        # Verify DAG acyclicity and resolve deterministic topological order
+        if order is not None:
+            order_t = tuple(str(a) for a in order)
+            if len(order_t) != len(attrs) or set(order_t) != attr_set:
+                raise ValueError(
+                    f"order must be a permutation of domain attrs {attrs}, got {order_t}."
+                )
+            pos = {a: i for i, a in enumerate(order_t)}
+            for a in attrs:
+                for p in norm_parents[a]:
+                    if pos[p] >= pos[a]:
+                        raise ValueError(
+                            f"Invalid topological order: parent '{p}' does not precede '{a}'."
+                        )
+            topo_order = order_t
+        else:
+            indeg_work = dict(indeg)
+            ready = sorted([a for a in attrs if indeg_work[a] == 0], key=attr_index.__getitem__)
+            q = deque(ready)
+            topo_list: list[str] = []
+            while q:
+                u = q.popleft()
+                topo_list.append(u)
+                newly_ready: list[str] = []
+                for v in children[u]:
+                    indeg_work[v] -= 1
+                    if indeg_work[v] == 0:
+                        newly_ready.append(v)
+                if newly_ready:
+                    merged = sorted(list(q) + newly_ready, key=attr_index.__getitem__)
+                    q = deque(merged)
+            if len(topo_list) != len(attrs):
+                raise ValueError("Parent graph contains a cycle and is not a DAG.")
+            topo_order = tuple(topo_list)
+
+        norm_cpts: dict[str, np.ndarray] = {}
+        for a in attrs:
+            pa = norm_parents[a]
+            expected_shape = tuple(int(self._domain[p]) for p in pa) + (int(self._domain[a]),)
+            arr = np.asarray(cpts[a], dtype=np.float64)
+            if arr.shape != expected_shape:
+                raise ValueError(
+                    f"CPT for '{a}' has shape {arr.shape}, expected {expected_shape}."
+                )
+            if not np.all(np.isfinite(arr)) or np.any(arr < 0.0):
+                raise ValueError(f"CPT for '{a}' must be finite and non-negative.")
+            row_sums = arr.sum(axis=-1, keepdims=True)
+            if np.any(row_sums <= 0.0):
+                raise ValueError(f"CPT for '{a}' has parent slice with non-positive probability sum.")
+            norm_cpts[a] = (arr / row_sums).copy()
+
+        self._parents: dict[str, tuple[str, ...]] = norm_parents
+        self._order: tuple[str, ...] = topo_order
+        self._cpts: dict[str, np.ndarray] = norm_cpts
+
+    @property
+    def domain(self) -> Domain:
+        return self._domain
+
+    @property
+    def order(self) -> tuple[str, ...]:
+        return self._order
+
+    @property
+    def parents(self) -> dict[str, tuple[str, ...]]:
+        return dict(self._parents)
+
+    def cpt(self, attr: str) -> np.ndarray:
+        """Return a copy of the normalized CPT P(attr | parents[attr])."""
+        return self._cpts[str(attr)].copy()
+
+    def marginal(self, attrs: Sequence[str]) -> np.ndarray:
+        """Compute exact normalized marginal over attrs via barren pruning and variable elimination."""
+        attrs_t = _normalize_attrs(attrs, self._domain)
+        if len(attrs_t) == 0:
+            return np.array(1.0, dtype=np.float64)
+
+        query_set = set(attrs_t)
+        # Prune barren nodes: retain only ancestors of queried attributes.
+        ancestors: set[str] = set(attrs_t)
+        bfs: deque[str] = deque(attrs_t)
+        while bfs:
+            node = bfs.popleft()
+            for p in self._parents[node]:
+                if p not in ancestors:
+                    ancestors.add(p)
+                    bfs.append(p)
+
+        all_factors: list[tuple[tuple[str, ...], np.ndarray]] = [
+            (self._parents[v] + (v,), self._cpts[v])
+            for v in self._order
+            if v in ancestors
+        ]
+
+        # Partition factors into connected components over shared attributes.
+        adj_vars: dict[str, set[str]] = {v: set() for v in ancestors}
+        for scope, _ in all_factors:
+            for i, u in enumerate(scope):
+                for v in scope[i + 1 :]:
+                    adj_vars[u].add(v)
+                    adj_vars[v].add(u)
+
+        visited: set[str] = set()
+        attr_index = {a: i for i, a in enumerate(self._domain.attrs)}
+        comp_marginals: list[tuple[tuple[str, ...], np.ndarray]] = []
+
+        for q_start in attrs_t:
+            if q_start in visited:
+                continue
+            comp_vars: set[str] = set()
+            comp_q: deque[str] = deque([q_start])
+            visited.add(q_start)
+            while comp_q:
+                u = comp_q.popleft()
+                comp_vars.add(u)
+                for v in adj_vars[u]:
+                    if v not in visited:
+                        visited.add(v)
+                        comp_q.append(v)
+
+            comp_query = tuple(a for a in attrs_t if a in comp_vars)
+            factors = [f for f in all_factors if f[0][0] in comp_vars]
+            to_elim = set(comp_vars) - query_set
+
+            while to_elim:
+                # Greedy min-induced-factor-size elimination order.
+                best_var: str | None = None
+                best_key: tuple[int, int] | None = None
+                for cand in to_elim:
+                    union_vars: set[str] = set()
+                    for scope, _ in factors:
+                        if cand in scope:
+                            union_vars.update(scope)
+                    induced_size = 1
+                    for u in union_vars:
+                        if u != cand:
+                            induced_size *= int(self._domain[u])
+                    key = (induced_size, attr_index[cand])
+                    if best_key is None or key < best_key:
+                        best_key = key
+                        best_var = cand
+
+                assert best_var is not None
+                to_elim.remove(best_var)
+                touching = [f for f in factors if best_var in f[0]]
+                other = [f for f in factors if best_var not in f[0]]
+                if touching:
+                    merged_scope, merged_arr = _multiply_factors_np(touching)
+                    axis = merged_scope.index(best_var)
+                    reduced_arr = merged_arr.sum(axis=axis)
+                    reduced_scope = tuple(a for a in merged_scope if a != best_var)
+                    if reduced_scope:
+                        other.append((reduced_scope, reduced_arr))
+                factors = other
+
+            comp_scope, comp_arr = _multiply_factors_np(factors, comp_query)
+            comp_marginals.append((comp_scope, comp_arr))
+
+        full_scope, full_arr = _multiply_factors_np(comp_marginals, attrs_t)
+        assert full_scope == attrs_t
+        out = np.clip(full_arr, 0.0, None)
+        total = float(out.sum())
+        if not math.isfinite(total) or total <= 0.0:
+            raise ValueError(f"BNModel marginal over {attrs_t} has non-positive sum {total!r}.")
+        out = out / total
+        expected_shape = tuple(int(self._domain[a]) for a in attrs_t)
+        if out.shape != expected_shape:
+            raise ValueError(
+                f"Marginal shape {out.shape} does not match expected {expected_shape}."
+            )
+        return out
+
+    def sample(self, n: int, *, rng: np.random.Generator | None = None) -> pd.DataFrame:
+        """Draw n exact ancestral samples in deterministic topological order."""
+        if n <= 0:
+            raise ValueError(f"n must be > 0, got {n}.")
+        gen = rng if rng is not None else np.random.default_rng()
+        n_int = int(n)
+        cols: dict[str, np.ndarray] = {}
+
+        for v in self._order:
+            pa = self._parents[v]
+            cpt = self._cpts[v]
+            k_v = int(self._domain[v])
+            u = gen.random(n_int)
+
+            if not pa:
+                cdf = np.cumsum(cpt, dtype=np.float64)
+                cdf[-1] = 1.0 + 1e-15
+                cols[v] = np.argmax(u[:, None] < cdf[None, :], axis=1).astype(np.int64)
+            else:
+                pa_dims = tuple(int(self._domain[p]) for p in pa)
+                pa_arrays = [cols[p] for p in pa]
+                flat_pa = np.ravel_multi_index(pa_arrays, dims=pa_dims)
+                cpt_2d = cpt.reshape((-1, k_v))
+                cdf = np.cumsum(cpt_2d, axis=1, dtype=np.float64)
+                cdf[:, -1] = 1.0 + 1e-15
+                cols[v] = np.argmax(u[:, None] < cdf[flat_pa], axis=1).astype(np.int64)
+
+        return pd.DataFrame({attr: cols[attr] for attr in self._domain.attrs})
 
 
 def _log_base(vals: np.ndarray, base: float) -> np.ndarray:
