@@ -276,3 +276,156 @@ def test_pgm_model_sample_silences_mbi_groupby_future_warning() -> None:
         str(w.message) for w in caught if issubclass(w.category, FutureWarning)
     ]
     assert not any("DataFrameGroupBy.apply" in msg for msg in future_msgs)
+
+
+@pytest.mark.parametrize("backend", ["installed_mbi_1_0", "vendored_graphical_model"])
+def test_pgm_model_sample_indirect_path_eliminated_proxy(backend: str) -> None:
+    """PGMModel.sample() preserves indirect path X-W-Y when proxy W is eliminated before X and Y."""
+    rng = np.random.default_rng(77)
+    n_fit = 4000
+    a = rng.integers(0, 5, size=n_fit)
+    x = np.where(rng.random(n_fit) < 0.75, a % 2, 1 - (a % 2))
+    w = np.where(rng.random(n_fit) < 0.90, x, 1 - x)
+    y = np.where(rng.random(n_fit) < 0.90, w, 1 - w)
+    b = np.where(y == 1, rng.integers(2, 5, size=n_fit), rng.integers(0, 3, size=n_fit))
+    df = pd.DataFrame({"A": a, "X": x, "W": w, "Y": y, "B": b})
+    dom_dict = {"A": 5, "X": 2, "W": 2, "Y": 2, "B": 5}
+    dom = mbi.Domain(list(dom_dict.keys()), list(dom_dict.values()))
+    cliques = [("A", "X"), ("X", "W"), ("W", "Y"), ("Y", "B")]
+
+    _, elim_order = mbi.junction_tree.make_junction_tree(dom, cliques)
+    assert elim_order.index("W") < min(elim_order.index("X"), elim_order.index("Y"))
+
+    est = (
+        _fit_installed_mbi(df, dom_dict, cliques)
+        if backend == "installed_mbi_1_0"
+        else _fit_vendored_mbi(df, dom_dict, cliques)
+    )
+    model = PGMModel(est)
+    c_xy = CISpec(name="xy", X=["X"], Y=["Y"], Z=[])
+    mod_cmi = exact_model_cmi(model, c_xy)
+    assert mod_cmi > 0.15
+
+    n_samp = 30_000
+    sampled = model.sample(n_samp, rng=np.random.default_rng(123))
+    p_mod = model.marginal(dom.attrs)
+    p_emp = empirical_marginal(sampled, dom, dom.attrs)
+    tvd_full = 0.5 * float(np.abs(p_mod - p_emp).sum())
+    assert tvd_full < 0.025
+
+    emp_cmi = empirical_cmi(sampled, c_xy, domain=dom)
+    assert emp_cmi > 0.15
+    assert abs(emp_cmi - mod_cmi) < 0.02
+
+
+@pytest.mark.parametrize("backend", ["installed_mbi_1_0", "vendored_graphical_model"])
+def test_pgm_model_sample_no_berkson_collider_leak_and_negative_clip(backend: str) -> None:
+    """Verify no Berkson collider leak (X -> Z <- Y), conditional CI sampling, and -1e-16 clipping."""
+    dom = mbi.Domain(["X", "Y", "Z"], [4, 4, 2])
+    p_xyz = np.zeros((4, 4, 2), dtype=np.float64)
+    for xv in range(4):
+        for yv in range(4):
+            z_main = (xv + yv) % 2
+            p_xyz[xv, yv, z_main] = 0.92 / 16.0
+            p_xyz[xv, yv, 1 - z_main] = 0.08 / 16.0
+    counts_xyz = p_xyz.ravel() * 10_000.0
+
+    if backend == "installed_mbi_1_0":
+        est_col = mbi_est.mirror_descent(
+            dom, [mbi.LinearMeasurement(counts_xyz, ("X", "Y", "Z"), 1.0)], iters=500
+        )
+    else:
+        v_dom = vendored_mbi.Domain(list(dom.attrs), list(dom.shape))
+        est_col = vendored_mbi.estimation.mirror_descent(
+            v_dom,
+            [vendored_mbi.LinearMeasurement(counts_xyz, ("X", "Y", "Z"), 1.0)],
+            iters=500,
+        )
+
+    collider_model = PGMModel(est_col)
+    c_xy = CISpec(name="xy", X=["X"], Y=["Y"], Z=[])
+    c_xy_z = CISpec(name="xy_z", X=["X"], Y=["Y"], Z=["Z"])
+    assert exact_model_cmi(collider_model, c_xy) <= 1e-10
+    assert exact_model_cmi(collider_model, c_xy_z) > 0.2
+
+    n_samp = 30_000
+    sampled_col = collider_model.sample(n_samp, rng=np.random.default_rng(321))
+    assert empirical_cmi(sampled_col, c_xy, domain=dom) < 5.0 * cmi_sampling_floor(dom, c_xy, n_samp)
+    tvd_col = 0.5 * float(
+        np.abs(collider_model.marginal(dom.attrs) - empirical_marginal(sampled_col, dom, dom.attrs)).sum()
+    )
+    assert tvd_col < 0.02
+
+    # Conditional CI MRF (X - Z - Y) with low-cardinality Z also samples cleanly without round() distortion
+    counts_xz = (p_xyz.sum(axis=1) * 10_000.0).ravel()
+    counts_yz = (p_xyz.sum(axis=0) * 10_000.0).ravel()
+    if backend == "installed_mbi_1_0":
+        est_ci = mbi_est.mirror_descent(
+            dom,
+            [
+                mbi.LinearMeasurement(counts_xz, ("X", "Z"), 1.0),
+                mbi.LinearMeasurement(counts_yz, ("Y", "Z"), 1.0),
+            ],
+            iters=500,
+        )
+    else:
+        v_dom = vendored_mbi.Domain(list(dom.attrs), list(dom.shape))
+        est_ci = vendored_mbi.estimation.mirror_descent(
+            v_dom,
+            [
+                vendored_mbi.LinearMeasurement(counts_xz, ("X", "Z"), 1.0),
+                vendored_mbi.LinearMeasurement(counts_yz, ("Y", "Z"), 1.0),
+            ],
+            iters=500,
+        )
+    ci_model = PGMModel(est_ci)
+    assert exact_model_cmi(ci_model, c_xy_z) <= 1e-10
+    sampled_ci = ci_model.sample(n_samp, rng=np.random.default_rng(654))
+    assert empirical_cmi(sampled_ci, c_xy_z, domain=dom) < 5.0 * cmi_sampling_floor(
+        dom, c_xy_z, n_samp
+    )
+
+
+def test_pgm_model_sample_clips_tiny_negatives_and_uniform_fallback() -> None:
+    """PGMModel.sample() clips -1e-16 entries and falls back to uniform on zero slices."""
+
+    class _MockFactor:
+        def __init__(self, arr: np.ndarray) -> None:
+            self._arr = arr
+
+        def datavector(self, flatten: bool = False) -> np.ndarray:
+            return self._arr.ravel() if flatten else self._arr
+
+    class _MockEst:
+        domain = mbi.Domain(["X", "Y"], [2, 2])
+        cliques = [("X", "Y")]
+
+        def project(self, attrs: tuple[str, ...]) -> _MockFactor:
+            if tuple(attrs) == ("X",):
+                return _MockFactor(np.array([0.5, 0.5]))
+            if tuple(attrs) == ("Y",):
+                return _MockFactor(np.array([0.5, 0.5]))
+            if tuple(attrs) == ("X", "Y"):
+                return _MockFactor(np.array([[-1e-16, 0.5], [0.5, -1e-16]]))
+            if tuple(attrs) == ("Y", "X"):
+                return _MockFactor(np.array([[-1e-16, 0.5], [0.5, -1e-16]]))
+            raise AssertionError(f"Unexpected attrs {attrs}")
+
+    model = PGMModel(_MockEst())
+    sampled = model.sample(400, rng=np.random.default_rng(0))
+    assert sampled.shape == (400, 2)
+    assert ((sampled["X"] + sampled["Y"]) == 1).all()
+
+
+def test_seeding_64bit_seed_mask() -> None:
+    """set_global_seed accepts >32-bit and negative seeds without numpy legacy seed ValueError."""
+    big_seed = (1 << 40) + 12345
+    s1 = set_global_seed(big_seed)
+    d1 = np.random.random(4)
+    s2 = set_global_seed(big_seed)
+    d2 = np.random.random(4)
+    assert np.array_equal(d1, d2)
+    assert np.array_equal(s1.np_rng.random(4), s2.np_rng.random(4))
+
+    s_neg = set_global_seed(-42)
+    assert np.isfinite(s_neg.np_rng.random())

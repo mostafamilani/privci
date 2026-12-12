@@ -209,3 +209,69 @@ def test_structure_metrics() -> None:
     assert summ["n_side_L"] == 1 and summ["n_side_R"] == 1
     assert math.isclose(summ["jaccard_vs_unconstrained"], 1.0 / 3.0)
     assert math.isclose(summ["mi_sum"], mi_sum)
+
+    # 0-edge forest emits mi_sum = 0.0 instead of omitting the key
+    s_empty = {"scopes": [["A"], ["B"], ["C"], ["D"]], "edges": []}
+    summ_empty = summarize_structure(s_empty, real_df=df, domain=dom)
+    assert summ_empty["n_edges"] == 0
+    assert summ_empty["mi_sum"] == 0.0
+
+
+def test_batch1_metric_base_eo_and_sparse_entropy_guards() -> None:
+    """Verify base scaling in evaluate_constraints, empty-(Y,S) EO guard, and _sparse_entropy bounds."""
+    from privci_j.metrics.theory import _sparse_entropy
+
+    dom = Domain(["X", "Y", "Z"], [3, 2, 2])
+    c = CISpec(name="c", X=("X",), Y=("Y",), Z=("Z",))
+    rng = np.random.default_rng(5)
+    df_c = pd.DataFrame(
+        {
+            "X": rng.integers(0, 3, size=200),
+            "Y": rng.integers(0, 2, size=200),
+            "Z": rng.integers(0, 2, size=200),
+        }
+    )
+    ev_bits = evaluate_constraints([c], synth_df=df_c, domain=dom, base=2.0)
+    assert math.isclose(
+        ev_bits["per_constraint"]["c"]["cmi_floor"],
+        cmi_floor_asymptotic(dom, c, len(df_c), base=2.0),
+        rel_tol=1e-12,
+    )
+    assert math.isclose(
+        ev_bits["per_constraint"]["c"]["cmi_floor"],
+        cmi_floor_asymptotic(dom, c, len(df_c), base=math.e) / math.log(2.0),
+        rel_tol=1e-12,
+    )
+
+    # Empty (Y=1, S=1) subgroup in test_df must yield finite EO gap without NaN
+    dom_ml = Domain(["S", "A", "Y"], [2, 2, 2])
+    spec_ml = DatasetSpec(
+        name="empty_subgroup",
+        roles={"protected": ("S",), "outcome": ("Y",), "admissible": ("A",)},
+        constraints=(CISpec(name="main", X=("S",), Y=("Y",), Z=("A",)),),
+        ml={"inputs": ["S", "A"], "label": "Y", "protected": "S"},
+    )
+    tr_df = pd.DataFrame(
+        {
+            "S": [0, 0, 1, 1] * 25,
+            "A": [0, 1, 0, 1] * 25,
+            "Y": [0, 1, 0, 1] * 25,
+        }
+    )
+    # In test_df, subgroup (S=1, Y=1) is completely absent, while S=0 has both Y=0 and Y=1
+    te_df = pd.DataFrame(
+        {
+            "S": [0] * 20 + [1] * 20,
+            "A": [0, 1] * 20,
+            "Y": ([0, 1] * 10) + ([0] * 20),
+        }
+    )
+    ds_res = evaluate_downstream(tr_df, te_df, dom_ml, spec_ml, classifiers=("lr",), seed=0)
+    assert math.isfinite(ds_res["lr"].eo_gap)
+    assert 0.0 <= ds_res["lr"].eo_gap <= 1.0
+
+    # _sparse_entropy handles arr.max() >= domain[col] without radix overflow/collision
+    small_dom = Domain(["A", "B"], [2, 2])
+    df_oob = pd.DataFrame({"A": [0, 0, 2, 2], "B": [0, 1, 0, 1]})
+    h_oob = _sparse_entropy(df_oob, ["A", "B"], domain=small_dom)
+    assert math.isclose(h_oob, math.log(4.0), rel_tol=1e-12)

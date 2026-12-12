@@ -8,6 +8,7 @@ matplotlib.use("Agg")
 
 import argparse
 import json
+import math
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -80,6 +81,14 @@ def _role_sets(payload: Mapping[str, Any]) -> tuple[set[str], set[str], set[str]
     return x_set, y_set, z_set
 
 
+def _is_main_full_frac(payload: Mapping[str, Any]) -> bool:
+    cset = str(payload.get("constraint_set", "main"))
+    if cset != "main":
+        return False
+    nf = payload.get("n_frac", 1.0)
+    return nf is None or math.isclose(float(nf), 1.0, rel_tol=0.0, abs_tol=1e-9)
+
+
 def plot_dag_comparison(
     structures: Sequence[Mapping[str, Any]],
     *,
@@ -99,22 +108,42 @@ def plot_dag_comparison(
         and int(p.get("seed", -1)) == int(seed)
         and str(p.get("method", "")).lower() in target_methods
         and p.get("dag_parents") is not None
+        and _is_main_full_frac(p)
         and (eps is None or math_close_eps(p.get("eps"), eps))
-        and (fold is None or int(p.get("fold", -1)) == int(fold))
+        and (fold is None or (p.get("fold") is not None and int(p["fold"]) == int(fold)))
         and (experiment is None or str(p.get("experiment", "")).lower() == experiment.lower())
     ]
     if not matched:
         return None
 
+    # Prefer (fold, eps) cells where privci_privbayes_moral is also present (e.g. E4 fold 1)
     if eps is None:
-        eps_vals = sorted({float(p["eps"]) for p in matched if p.get("eps") is not None})
+        moral_eps = sorted(
+            {
+                float(p["eps"])
+                for p in matched
+                if str(p.get("method", "")).lower() == "privci_privbayes_moral"
+                and p.get("eps") is not None
+            }
+        )
+        eps_vals = moral_eps or sorted(
+            {float(p["eps"]) for p in matched if p.get("eps") is not None}
+        )
         if eps_vals:
             chosen_eps = eps_vals[-1]
             matched = [p for p in matched if p.get("eps") is not None and math_close_eps(p["eps"], chosen_eps)]
     if fold is None:
-        folds = sorted({int(p["fold"]) for p in matched if p.get("fold") is not None})
+        moral_folds = sorted(
+            {
+                int(p["fold"])
+                for p in matched
+                if str(p.get("method", "")).lower() == "privci_privbayes_moral"
+                and p.get("fold") is not None
+            }
+        )
+        folds = moral_folds or sorted({int(p["fold"]) for p in matched if p.get("fold") is not None})
         if folds:
-            matched = [p for p in matched if int(p.get("fold", -1)) == folds[0]]
+            matched = [p for p in matched if p.get("fold") is not None and int(p["fold"]) == folds[0]]
 
     by_method: dict[str, Mapping[str, Any]] = {}
     for p in matched:
@@ -233,6 +262,7 @@ def generate_dag_plots(
     seed: int = 0,
     eps: float | None = None,
     fold: int | None = None,
+    benchmark: str | None = "B1",
 ) -> list[Path]:
     """Read structures/*.json and generate PrivBayes DAG comparisons per dataset."""
     res_dir = Path(results_dir)
@@ -240,11 +270,26 @@ def generate_dag_plots(
     if not structures:
         return []
 
+    filtered = [
+        p
+        for p in structures
+        if (
+            not p.get("experiment")
+            or str(p.get("experiment", "")).lower() in ("e3", "e4")
+        )
+        and (
+            benchmark is None
+            or not p.get("benchmark")
+            or str(p.get("benchmark", "")).upper() == str(benchmark).strip().upper()
+        )
+        and _is_main_full_frac(p)
+    ]
+
     fig_dir = Path(out_dir) if out_dir is not None else (res_dir / "figures" / "dags")
     available_ds = sorted(
         {
             str(p["dataset"])
-            for p in structures
+            for p in filtered
             if p.get("dag_parents") is not None and p.get("dataset") is not None
         }
     )
@@ -256,7 +301,7 @@ def generate_dag_plots(
     outputs: list[Path] = []
     for ds in target_ds:
         res = plot_dag_comparison(
-            structures, dataset=ds, seed=seed, eps=eps, fold=fold, out_dir=fig_dir
+            filtered, dataset=ds, seed=seed, eps=eps, fold=fold, out_dir=fig_dir
         )
         if res is not None:
             outputs.extend(res)

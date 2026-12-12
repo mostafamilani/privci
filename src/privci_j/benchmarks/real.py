@@ -238,8 +238,8 @@ def load_real_fold(
         if not req_path.is_file():
             raise FileNotFoundError(_missing_preprocessed_message(spec.name, req_path))
 
-    train_raw = pd.read_csv(train_path)
-    test_raw = pd.read_csv(test_path)
+    train_raw = pd.read_csv(train_path, encoding="utf-8")
+    test_raw = pd.read_csv(test_path, encoding="utf-8")
     if len(train_raw) == 0 or len(test_raw) == 0:
         raise ValueError(
             f"Dataset '{spec.name}' fold {fold_int} has empty split "
@@ -292,7 +292,7 @@ def load_real_encoded(
         if not req_path.is_file():
             raise FileNotFoundError(_missing_preprocessed_message(spec.name, req_path))
 
-    df_raw = pd.read_csv(encoded_path)
+    df_raw = pd.read_csv(encoded_path, encoding="utf-8")
     if len(df_raw) == 0:
         raise ValueError(f"Encoded dataset at {encoded_path} is empty.")
     dom, adjustments = load_real_domain(

@@ -493,9 +493,8 @@ def run_e1(
         set(existing_df["run_id"].astype(str)) if not existing_df.empty else set()
     )
 
-    config_hash = make_config_hash(cfg)
+    config_hash = make_config_hash(cfg, experiment="e1")
     git_commit = get_git_commit(repo_root)
-    new_rows: list[dict[str, Any]] = []
 
     if bench_norm in ("B1", "ALL"):
         target_datasets = (
@@ -517,7 +516,13 @@ def run_e1(
             for fold in target_folds:
                 expected_ids = [f"e1_B1_{ds_name}_f{fold}_{m}" for m in _E1_METHODS]
                 if all(
-                    is_run_cached(rid, structures_dir, cached_run_ids, overwrite)
+                    is_run_cached(
+                        rid,
+                        structures_dir,
+                        cached_run_ids,
+                        overwrite,
+                        expected_config_hash=config_hash,
+                    )
                     for rid in expected_ids
                 ):
                     continue
@@ -531,7 +536,16 @@ def run_e1(
                     overwrite=overwrite,
                     cached_run_ids=cached_run_ids,
                 )
-                new_rows.extend(fold_rows)
+                for r in fold_rows:
+                    cached_run_ids.add(str(r["run_id"]))
+                if fold_rows:
+                    existing_df = merge_and_save_csv(
+                        csv_path,
+                        existing_df,
+                        fold_rows,
+                        columns=E1_CSV_COLUMNS,
+                        sort_by=("benchmark", "dataset", "n_train", "fold", "method", "metric", "metric_key"),
+                    )
 
     if bench_norm in ("B4", "ALL"):
         e2_cfg = cfg.get("e2") or {}
@@ -555,7 +569,13 @@ def run_e1(
                 f"e1_B4_{b4_data.dataset}_n{n_train_b4}_{m}" for m in _E1_METHODS
             ]
             if all(
-                is_run_cached(rid, structures_dir, cached_run_ids, overwrite)
+                is_run_cached(
+                    rid,
+                    structures_dir,
+                    cached_run_ids,
+                    overwrite,
+                    expected_config_hash=config_hash,
+                )
                 for rid in expected_ids
             ):
                 continue
@@ -568,13 +588,22 @@ def run_e1(
                 overwrite=overwrite,
                 cached_run_ids=cached_run_ids,
             )
-            new_rows.extend(b4_rows)
+            for r in b4_rows:
+                cached_run_ids.add(str(r["run_id"]))
+            if b4_rows:
+                existing_df = merge_and_save_csv(
+                    csv_path,
+                    existing_df,
+                    b4_rows,
+                    columns=E1_CSV_COLUMNS,
+                    sort_by=("benchmark", "dataset", "n_train", "fold", "method", "metric", "metric_key"),
+                )
 
-    if new_rows or not csv_path.is_file():
+    if not csv_path.is_file():
         merge_and_save_csv(
             csv_path,
             existing_df,
-            new_rows,
+            [],
             columns=E1_CSV_COLUMNS,
             sort_by=("benchmark", "dataset", "n_train", "fold", "method", "metric", "metric_key"),
         )

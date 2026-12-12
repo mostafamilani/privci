@@ -27,16 +27,22 @@ _FAMILY_COLORS: dict[str, str] = {
 
 _METHOD_LABELS: dict[str, str] = {
     "privci_aim": "PrivCI-AIM (struct)",
+    "privci_aim_planned": "PrivCI-AIM (planned)",
+    "privci_aim_triangulated": "PrivCI-AIM (triangulated)",
+    "privci_aim_direct_only": "PrivCI-AIM (direct-only)",
     "aim+repair": "AIM+Repair",
+    "aim+repair_c3": "AIM+Repair (3-cycle)",
     "aim+decouple": "AIM+Decouple",
     "aim": "AIM (unconstrained)",
     "privci_mst": "PrivCI-MST (struct)",
     "mst+repair": "MST+Repair",
+    "mst+repair_c3": "MST+Repair (3-cycle)",
     "mst+decouple": "MST+Decouple",
     "mst": "MST (unconstrained)",
     "privci_privbayes": "PrivCI-PrivBayes (d-sep)",
     "privci_privbayes_moral": "PrivCI-PrivBayes (moral)",
     "privbayes+repair": "PrivBayes+Repair",
+    "privbayes+repair_c3": "PrivBayes+Repair (3-cycle)",
     "privbayes+decouple": "PrivBayes+Decouple",
     "privbayes": "PrivBayes (unconstrained)",
     "privcir": "PrivCIR (soft)",
@@ -46,6 +52,13 @@ _METHOD_LABELS: dict[str, str] = {
 
 def _method_style(method: str) -> tuple[str, str, str]:
     m = str(method).strip().lower()
+    if m == "privci_aim_triangulated":
+        return "#72b7b2", "--", "P"
+    if m == "privci_aim_direct_only":
+        return "#d62728", "-.", "X"
+    if m == "privci_aim_planned":
+        return "#1f4e79", ":", "*"
+
     if "aim" in m:
         color = _FAMILY_COLORS["aim"]
     elif "mst" in m:
@@ -63,6 +76,8 @@ def _method_style(method: str) -> tuple[str, str, str]:
         ls, marker = "-", "v"
     elif m.startswith("privci_") or m == "prefair_g":
         ls, marker = "-", "o"
+    elif m.endswith("+repair_c3"):
+        ls, marker = "-.", "P"
     elif m.endswith("+repair"):
         ls, marker = "--", "s"
     elif m.endswith("+decouple"):
@@ -337,6 +352,8 @@ def plot_winner_heatmap(
     metric: str = "tvd_to_opt",
     metric_key: str = "2",
     x_axis: str = "rho_n2",
+    n_train: int | None = None,
+    stem_suffix: str = "",
     out_dir: Path,
 ) -> tuple[Path, Path] | None:
     """Plot winner-map heatmap across proxy strengths and privacy/data scale."""
@@ -345,6 +362,8 @@ def plot_winner_heatmap(
         & (df["metric_key"].astype(str) == str(metric_key))
         & (~df["method"].astype(str).isin(["aim", "mst", "privbayes"]))
     ].copy()
+    if n_train is not None and "n_train" in sub.columns:
+        sub = sub[sub["n_train"].astype(int) == int(n_train)]
     if sub.empty:
         return None
 
@@ -381,6 +400,14 @@ def plot_winner_heatmap(
         "#72b7b2",
         "#ff9da6",
         "#9d755d",
+        "#eeca3b",
+        "#bab0ac",
+        "#1f77b4",
+        "#ff7f0e",
+        "#2ca02c",
+        "#d62728",
+        "#9467bd",
+        "#17becf",
     ]
     method_to_idx = {m: i for i, m in enumerate(methods)}
 
@@ -433,7 +460,8 @@ def plot_winner_heatmap(
     ax.set_yticklabels(y_labels, fontsize=8.5)
     ax.set_xlabel(x_label, fontsize=10)
     ax.set_ylabel("B4 Scenario", fontsize=10)
-    ax.set_title(f"E2 Winner Map ({metric}, key={metric_key})", fontsize=11)
+    n_suffix = f" (N={int(n_train)})" if n_train is not None else ""
+    ax.set_title(f"E2 Winner Map ({metric}, key={metric_key}){n_suffix}", fontsize=11)
 
     present_indices = sorted({int(v) for v in grid_idx.ravel() if v >= 0})
     legend_patches = [
@@ -460,7 +488,7 @@ def plot_winner_heatmap(
     return _save_fig(
         fig,
         out_dir,
-        f"winner_map_{metric}_{metric_key}_{x_axis}",
+        f"winner_map_{metric}_{metric_key}_{x_axis}{stem_suffix}",
         extra_artists=extra_artists,
     )
 
@@ -476,12 +504,17 @@ def generate_crossover_plots(
     if not csv_path.is_file():
         raise FileNotFoundError(f"E2 results CSV not found: {csv_path}")
 
-    df = pd.read_csv(csv_path)
+    df = pd.read_csv(csv_path, encoding="utf-8")
     if df.empty:
         raise ValueError(f"E2 results CSV is empty: {csv_path}")
 
     structures = _load_structures(res_dir / "structures")
     fig_dir = Path(out_dir) if out_dir is not None else (res_dir / "figures" / "crossover")
+    n_vals = (
+        sorted({int(x) for x in df["n_train"].dropna().unique()})
+        if "n_train" in df.columns
+        else []
+    )
 
     outputs: list[Path] = []
     for metric, key in (
@@ -495,17 +528,53 @@ def generate_crossover_plots(
                 df, structures, metric=metric, metric_key=key, out_dir=fig_dir
             )
         )
-        for x_ax in ("rho_n2", "eps"):
-            res_hm = plot_winner_heatmap(
+        res_rho = plot_winner_heatmap(
+            df,
+            structures,
+            metric=metric,
+            metric_key=key,
+            x_axis="rho_n2",
+            out_dir=fig_dir,
+        )
+        if res_rho is not None:
+            outputs.extend(res_rho)
+
+        if len(n_vals) > 1:
+            for nv in n_vals:
+                res_n = plot_winner_heatmap(
+                    df,
+                    structures,
+                    metric=metric,
+                    metric_key=key,
+                    x_axis="eps",
+                    n_train=nv,
+                    stem_suffix=f"_n{nv}",
+                    out_dir=fig_dir,
+                )
+                if res_n is not None:
+                    outputs.extend(res_n)
+            res_eps = plot_winner_heatmap(
                 df,
                 structures,
                 metric=metric,
                 metric_key=key,
-                x_axis=x_ax,
+                x_axis="eps",
+                n_train=n_vals[-1],
                 out_dir=fig_dir,
             )
-            if res_hm is not None:
-                outputs.extend(res_hm)
+            if res_eps is not None:
+                outputs.extend(res_eps)
+        else:
+            res_eps = plot_winner_heatmap(
+                df,
+                structures,
+                metric=metric,
+                metric_key=key,
+                x_axis="eps",
+                out_dir=fig_dir,
+            )
+            if res_eps is not None:
+                outputs.extend(res_eps)
 
     return outputs
 

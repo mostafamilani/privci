@@ -49,9 +49,11 @@ def cmi_floor_asymptotic(
     domain: Domain | Mapping[str, int],
     constraint: CISpec,
     n: int,
+    *,
+    base: float = math.e,
 ) -> float:
-    """Asymptotic expected empirical CMI under CI: (|X|-1)(|Y|-1)|Z| / (2n) in nats."""
-    return float(cmi_sampling_floor(domain, constraint, n))
+    """Asymptotic expected empirical CMI under CI: (|X|-1)(|Y|-1)|Z| / (2n) in base units."""
+    return float(cmi_sampling_floor(domain, constraint, n, base=base))
 
 
 def cmi_floor_simulated(
@@ -186,7 +188,7 @@ def evaluate_constraints(
     for idx, c in enumerate(constraints):
         c_model = model_cmi(model, c, base=base)
         c_table = table_cmi(frame, c, domain=dom, base=base)
-        c_floor = cmi_floor_asymptotic(dom, c, n_rows)
+        c_floor = cmi_floor_asymptotic(dom, c, n_rows, base=base)
         stat, dof, pval = ci_test_pvalue(frame, c, method="g_test")
 
         entry: dict[str, Any] = {

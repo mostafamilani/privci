@@ -302,11 +302,13 @@ class PrivBayes(Synthesizer):
         dag_parents: dict[str, tuple[str, ...]] = {root: ()}
         remaining: list[str] = [a for a in attrs if a != root]
 
+        admission_time = 0.0
         if admission is not None:
+            t_adm = time.perf_counter()
             admission.commit((root, ()))
+            admission_time += time.perf_counter() - t_adm
 
         # Step 2: Greedy Bayesian network construction
-        admission_time = 0.0
         select_time = 0.0
         n_rejected_per_round: list[int] = []
         eps_step = math.sqrt(8.0 * rho_struct / float(d - 1)) if d > 1 else 0.0
@@ -316,13 +318,19 @@ class PrivBayes(Synthesizer):
             candidates: list[tuple[str, tuple[str, ...]]] = []
             n_rejected_round = 0
 
-            t_adm_start = time.perf_counter()
+            t_enum_start = time.perf_counter()
+            round_adm_time = 0.0
             for child in remaining:
                 child_cands: list[tuple[str, tuple[str, ...]]] = []
                 for s in range(max_s, -1, -1):
                     if s == 0:
                         cand_pa: tuple[str, ...] = ()
-                        ok = True if admission is None else admission.admits((child, cand_pa))
+                        if admission is None:
+                            ok = True
+                        else:
+                            t_adm = time.perf_counter()
+                            ok = admission.admits((child, cand_pa))
+                            round_adm_time += time.perf_counter() - t_adm
                         if ok:
                             child_cands.append((child, cand_pa))
                             break
@@ -335,14 +343,21 @@ class PrivBayes(Synthesizer):
                                 and int(dom.size((child,) + pa)) > self.max_family_cells
                             ):
                                 continue
-                            if admission is None or admission.admits((child, pa)):
+                            if admission is None:
+                                ok = True
+                            else:
+                                t_adm = time.perf_counter()
+                                ok = admission.admits((child, pa))
+                                round_adm_time += time.perf_counter() - t_adm
+                            if ok:
                                 child_cands.append((child, pa))
                             elif s == max_s:
                                 n_rejected_round += 1
                         if child_cands:
                             break
                 candidates.extend(child_cands)
-            admission_time += time.perf_counter() - t_adm_start
+            admission_time += round_adm_time
+            select_time += max(0.0, (time.perf_counter() - t_enum_start) - round_adm_time)
             n_rejected_per_round.append(n_rejected_round)
 
             if not candidates:
@@ -386,7 +401,9 @@ class PrivBayes(Synthesizer):
             select_time += time.perf_counter() - t_sel_start
 
             if admission is not None:
+                t_adm = time.perf_counter()
                 admission.commit((chosen_child, chosen_pa))
+                admission_time += time.perf_counter() - t_adm
             dag_parents[chosen_child] = chosen_pa
             visited_order.append(chosen_child)
             remaining.remove(chosen_child)

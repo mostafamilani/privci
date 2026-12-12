@@ -207,9 +207,14 @@ class PrivCIR(Synthesizer):
 
         t_sel_start = time.perf_counter()
         pairs = list(itertools.combinations(attrs, 2))
+        u_hat = {
+            a: np.asarray(est_init.project((a,)).datavector(), dtype=np.float64)
+            for a in attrs
+        }
+        total_hat = max(1e-12, float(est_init.total))
         weights: dict[tuple[str, str], float] = {}
         for a, b in pairs:
-            xhat = np.asarray(est_init.project((a, b)).datavector(), dtype=np.float64)
+            xhat = np.outer(u_hat[a], u_hat[b]).ravel() / total_hat
             x = np.asarray(data_c.project((a, b)).datavector(), dtype=np.float64)
             weights[(a, b)] = float(np.linalg.norm(x - xhat, 1))
 
@@ -302,6 +307,7 @@ class PrivCIR(Synthesizer):
             lambda_max=self.lambda_max,
             constraint=constraint_dict,
             reg_method=self.reg_method,
+            tv_method="L1",
         )
         ledger.record_post_processing("privcir_pmd")
         fit_time += time.perf_counter() - t_pmd_start

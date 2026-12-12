@@ -135,10 +135,11 @@ def plot_dataset_waterfall(
     # Error bars on Repair and BestSplit totals when multiple folds are present
     for idx in (0, len(labels) - 1):
         if cis[idx] > 0.0:
+            low_e = min(max(heights[idx], 0.0), cis[idx])
             ax.errorbar(
                 x[idx],
                 heights[idx],
-                yerr=cis[idx],
+                yerr=[[low_e], [cis[idx]]],
                 fmt="none",
                 ecolor="#111111",
                 elinewidth=1.1,
@@ -212,12 +213,27 @@ def plot_dataset_waterfall(
     return pdf_path, png_path
 
 
+def _nonneg_yerr(means: Sequence[float], cis: Sequence[float]) -> np.ndarray | None:
+    m_arr = np.asarray(means, dtype=np.float64)
+    c_arr = np.asarray(cis, dtype=np.float64)
+    if not np.any(c_arr > 0.0):
+        return None
+    low_arr = np.minimum(np.maximum(m_arr, 0.0), c_arr)
+    return np.vstack([low_arr, c_arr])
+
+
 def plot_price_summary(
     df: pd.DataFrame,
     out_dir: Path,
+    *,
+    benchmark: str | None = None,
+    stem: str = "price_summary",
 ) -> tuple[Path, Path]:
     """Generate cross-dataset E1 summary figure (price + ChowLiu vs ChowLiuCI)."""
-    datasets = sorted(df["dataset"].astype(str).unique())
+    sub_df = df
+    if benchmark is not None and "benchmark" in df.columns:
+        sub_df = df[df["benchmark"].astype(str).str.upper() == str(benchmark).strip().upper()]
+    datasets = sorted(sub_df["dataset"].astype(str).unique())
     if not datasets:
         raise ValueError("No datasets found in E1 CSV.")
 
@@ -229,7 +245,7 @@ def plot_price_summary(
     ci_mi_means, ci_mi_cis = [], []
 
     for ds in datasets:
-        sub_bs = df[(df["dataset"] == ds) & (df["method"] == "best_split")]
+        sub_bs = sub_df[(sub_df["dataset"] == ds) & (sub_df["method"] == "best_split")]
         r_m, r_c = _mean_ci95(sub_bs[sub_bs["metric"] == "repair_cost"]["value"].to_numpy(dtype=np.float64))
         b_m, b_c = _mean_ci95(sub_bs[sub_bs["metric"] == "bestsplit_cost"]["value"].to_numpy(dtype=np.float64))
         p_m, _ = _mean_ci95(sub_bs[sub_bs["metric"] == "price"]["value"].to_numpy(dtype=np.float64))
@@ -238,8 +254,8 @@ def plot_price_summary(
         price_means.append(p_m)
         best_cis.append(b_c)
 
-        sub_cl = df[(df["dataset"] == ds) & (df["method"] == "chow_liu")]
-        sub_ci = df[(df["dataset"] == ds) & (df["method"] == "chow_liu_ci")]
+        sub_cl = sub_df[(sub_df["dataset"] == ds) & (sub_df["method"] == "chow_liu")]
+        sub_ci = sub_df[(sub_df["dataset"] == ds) & (sub_df["method"] == "chow_liu_ci")]
         m1, c1 = _mean_ci95(sub_cl[sub_cl["metric"] == "structural_cost"]["value"].to_numpy(dtype=np.float64))
         m2, c2 = _mean_ci95(sub_ci[sub_ci["metric"] == "structural_cost"]["value"].to_numpy(dtype=np.float64))
         cl_sc_means.append(m1)
@@ -272,7 +288,7 @@ def plot_price_summary(
     )
     if any(c > 0.0 for c in best_cis):
         totals = [r + p for r, p in zip(repair_means, price_means)]
-        ax0.errorbar(x, totals, yerr=best_cis, fmt="none", ecolor="#111111", capsize=3, zorder=4)
+        ax0.errorbar(x, totals, yerr=_nonneg_yerr(totals, best_cis), fmt="none", ecolor="#111111", capsize=3, zorder=4)
     ax0.set_title("(a) Repair Cost vs. Price of Structure", fontsize=10.5)
     ax0.set_ylabel("CMI (nats)")
     ax0.set_xticks(x)
@@ -287,7 +303,7 @@ def plot_price_summary(
         x - w / 2.0,
         cl_sc_means,
         width=w,
-        yerr=cl_sc_cis if any(c > 0.0 for c in cl_sc_cis) else None,
+        yerr=_nonneg_yerr(cl_sc_means, cl_sc_cis),
         capsize=3,
         color="#72b7b2",
         edgecolor="#222222",
@@ -298,7 +314,7 @@ def plot_price_summary(
         x + w / 2.0,
         ci_sc_means,
         width=w,
-        yerr=ci_sc_cis if any(c > 0.0 for c in ci_sc_cis) else None,
+        yerr=_nonneg_yerr(ci_sc_means, ci_sc_cis),
         capsize=3,
         color="#e45756",
         edgecolor="#222222",
@@ -318,7 +334,7 @@ def plot_price_summary(
         x - w / 2.0,
         cl_mi_means,
         width=w,
-        yerr=cl_mi_cis if any(c > 0.0 for c in cl_mi_cis) else None,
+        yerr=_nonneg_yerr(cl_mi_means, cl_mi_cis),
         capsize=3,
         color="#72b7b2",
         edgecolor="#222222",
@@ -329,7 +345,7 @@ def plot_price_summary(
         x + w / 2.0,
         ci_mi_means,
         width=w,
-        yerr=ci_mi_cis if any(c > 0.0 for c in ci_mi_cis) else None,
+        yerr=_nonneg_yerr(ci_mi_means, ci_mi_cis),
         capsize=3,
         color="#e45756",
         edgecolor="#222222",
@@ -343,10 +359,12 @@ def plot_price_summary(
     ax2.grid(axis="y", linestyle="--", alpha=0.35, zorder=0)
     ax2.legend(fontsize=8, frameon=True)
 
+    if benchmark is not None:
+        fig.suptitle(f"E1 Price of Structure Summary ({benchmark})", fontsize=11.5, y=1.01)
     fig.tight_layout()
     out_dir.mkdir(parents=True, exist_ok=True)
-    pdf_path = out_dir / "price_summary.pdf"
-    png_path = out_dir / "price_summary.png"
+    pdf_path = out_dir / f"{stem}.pdf"
+    png_path = out_dir / f"{stem}.png"
     fig.savefig(pdf_path, bbox_inches="tight")
     fig.savefig(png_path, dpi=200, bbox_inches="tight")
     plt.close(fig)
@@ -365,7 +383,7 @@ def generate_price_plots(
     if not csv_path.is_file():
         raise FileNotFoundError(f"E1 results CSV not found: {csv_path}")
 
-    df = pd.read_csv(csv_path)
+    df = pd.read_csv(csv_path, encoding="utf-8")
     if df.empty:
         raise ValueError(f"E1 results CSV is empty: {csv_path}")
 
@@ -388,8 +406,31 @@ def generate_price_plots(
         outputs.extend([pdf_p, png_p])
 
     sub_df = df[df["dataset"].astype(str).isin(target_datasets)]
-    sum_pdf, sum_png = plot_price_summary(sub_df, fig_dir)
-    outputs.extend([sum_pdf, sum_png])
+    bms = (
+        sorted(sub_df["benchmark"].astype(str).str.upper().unique())
+        if "benchmark" in sub_df.columns
+        else []
+    )
+    if len(bms) <= 1:
+        sum_pdf, sum_png = plot_price_summary(sub_df, fig_dir)
+        outputs.extend([sum_pdf, sum_png])
+    else:
+        default_bm = "B1" if "B1" in bms else bms[0]
+        sum_pdf, sum_png = plot_price_summary(
+            sub_df,
+            fig_dir,
+            benchmark=default_bm,
+            stem="price_summary",
+        )
+        outputs.extend([sum_pdf, sum_png])
+        for bm in bms:
+            b_pdf, b_png = plot_price_summary(
+                sub_df,
+                fig_dir,
+                benchmark=bm,
+                stem=f"price_summary_{bm.lower()}",
+            )
+            outputs.extend([b_pdf, b_png])
     return outputs
 
 

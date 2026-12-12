@@ -48,6 +48,9 @@ def _sparse_entropy(
             break
         if domain is not None and c in domain:
             card = int(domain[c])
+            if arr.size > 0 and int(arr.max()) >= card:
+                can_pack = False
+                break
         else:
             card = int(arr.max()) + 1 if arr.size > 0 else 1
         card = max(1, card)

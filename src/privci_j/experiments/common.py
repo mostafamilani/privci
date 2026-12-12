@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ProcessPoolExecutor
 import hashlib
+import inspect
 import json
 import math
 import os
 from pathlib import Path
 import subprocess
 import tempfile
+import time
 import tracemalloc
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 import zlib
 
 import pandas as pd
@@ -18,7 +21,7 @@ import pandas as pd
 from privci_j.benchmarks.real import resolve_privci_root
 from privci_j.constraints import CISpec
 from privci_j.ledger import PrivacyLedger
-from privci_j.methods.aim import AIM, PrivCIAIM
+from privci_j.methods.aim import AIM, PrivCIAIM, PrivCIAIMPlanned
 from privci_j.methods.base import Synthesizer
 from privci_j.methods.mst import MST, PrivCIMST
 from privci_j.methods.prefair import PreFairG
@@ -47,10 +50,141 @@ CSV_COLUMNS: tuple[str, ...] = (
 )
 
 
-def make_config_hash(cfg: Mapping[str, Any]) -> str:
-    """Compute a deterministic SHA-256 hex digest of a parsed config mapping."""
-    canonical = json.dumps(cfg, sort_keys=True, separators=(",", ":"), default=str)
-    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+_GRID_ONLY_CONFIG_KEYS: frozenset[str] = frozenset(
+    {
+        "seeds",
+        "eps",
+        "folds",
+        "n_fracs",
+        "n_list",
+        "scenarios",
+        "b4_scenarios",
+        "n_constraints",
+        "corruptions",
+        "strengths",
+        "strengths_by_corruption",
+        "methods",
+        "datasets",
+        "workers",
+        "track_memory",
+        "output_dir",
+    }
+)
+
+_JAX_CLEAR_COUNTER = 0
+
+
+def configure_single_thread_env() -> None:
+    """Configure single-threaded BLAS/XLA CPU env vars in parent or worker processes."""
+    os.environ.setdefault("OMP_NUM_THREADS", "1")
+    os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+    os.environ.setdefault("MKL_NUM_THREADS", "1")
+    os.environ.setdefault("JAX_PLATFORMS", "cpu")
+    cur_xla = os.environ.get("XLA_FLAGS", "").strip()
+    required_flags = (
+        "--xla_cpu_multi_thread_eigen=false",
+        "intra_op_parallelism_threads=1",
+    )
+    if not cur_xla:
+        os.environ["XLA_FLAGS"] = " ".join(required_flags)
+    else:
+        missing = [flag for flag in required_flags if flag not in cur_xla]
+        if missing:
+            os.environ["XLA_FLAGS"] = f"{cur_xla} {' '.join(missing)}"
+
+
+def make_process_pool(
+    max_workers: int,
+    initializer: Callable[[], None] | None = None,
+    *,
+    max_tasks_per_child: int = 20,
+) -> ProcessPoolExecutor:
+    """Configure parent thread/XLA env and construct ProcessPoolExecutor safely."""
+    configure_single_thread_env()
+    kwargs: dict[str, Any] = {"max_workers": int(max_workers)}
+    if initializer is not None:
+        kwargs["initializer"] = initializer
+    if "max_tasks_per_child" in inspect.signature(ProcessPoolExecutor).parameters:
+        kwargs["max_tasks_per_child"] = int(max_tasks_per_child)
+    return ProcessPoolExecutor(**kwargs)
+
+
+def maybe_clear_jax_caches(every: int = 8) -> None:
+    """Periodically clear JAX XLA compilation caches to bound worker RAM usage."""
+    global _JAX_CLEAR_COUNTER
+    _JAX_CLEAR_COUNTER += 1
+    if every > 0 and (_JAX_CLEAR_COUNTER % every) == 0:
+        try:
+            import jax
+
+            jax.clear_caches()
+        except Exception:
+            pass
+
+
+def atomic_replace_with_retry(
+    src: Path,
+    dst: Path,
+    *,
+    retries: int = 6,
+    base_delay_s: float = 0.02,
+) -> None:
+    """Atomically replace dst with src, retrying transient Windows PermissionError locks."""
+    for attempt in range(max(1, int(retries))):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if attempt >= int(retries) - 1:
+                raise
+            time.sleep(float(base_delay_s) * (2**attempt))
+
+
+def make_config_hash(cfg: Mapping[str, Any], *, experiment: str | None = None) -> str:
+    """Compute a deterministic SHA-256 hex digest of full config or experiment hyperparameters."""
+    if experiment is None:
+        canonical = json.dumps(cfg, sort_keys=True, separators=(",", ":"), default=str)
+        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+    exp_key = str(experiment).strip().lower()
+    raw_datasets = cfg.get("datasets") or {}
+    ds_fingerprint: dict[str, Any] = {}
+    if isinstance(raw_datasets, Mapping):
+        for name, spec in raw_datasets.items():
+            if isinstance(spec, Mapping):
+                ds_fingerprint[str(name)] = {
+                    "roles": spec.get("roles"),
+                    "constraints": spec.get("constraints"),
+                    "ml": spec.get("ml"),
+                }
+    raw_global = cfg.get("experiment") or {}
+    global_fingerprint = (
+        {
+            k: v
+            for k, v in raw_global.items()
+            if k not in _GRID_ONLY_CONFIG_KEYS
+        }
+        if isinstance(raw_global, Mapping)
+        else {}
+    )
+    raw_exp = cfg.get(exp_key) or {}
+    exp_fingerprint = (
+        {
+            k: v
+            for k, v in raw_exp.items()
+            if k not in _GRID_ONLY_CONFIG_KEYS
+        }
+        if isinstance(raw_exp, Mapping)
+        else {}
+    )
+    payload = {
+        "experiment": exp_key,
+        "datasets": ds_fingerprint,
+        "global": global_fingerprint,
+        "params": exp_fingerprint,
+    }
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
 
 
 def get_git_commit(repo_root: Path | None = None) -> str:
@@ -93,6 +227,8 @@ def method_variant(method: str) -> str:
         return "unconstrained"
     if m in ("privci_aim", "privci_mst"):
         return "sep"
+    if m == "privci_aim_planned":
+        return "planned"
     if m == "privci_privbayes":
         return "dsep"
     if m == "privci_privbayes_moral":
@@ -105,6 +241,8 @@ def method_variant(method: str) -> str:
         return "prefair"
     if m == "privcir":
         return "soft"
+    if m.endswith("+repair_c3"):
+        return "optimal_c3"
     if m.endswith("+repair"):
         return "optimal"
     if m.endswith("+decouple"):
@@ -131,6 +269,7 @@ def base_family(method: str) -> str:
 _HARD_STRUCTURAL_METHODS: frozenset[str] = frozenset(
     {
         "privci_aim",
+        "privci_aim_planned",
         "privci_mst",
         "privci_aim_triangulated",
         "privci_privbayes",
@@ -184,6 +323,24 @@ def measure_peak_mb_end(state: tuple[bool, bool]) -> float:
 def resolve_aim_kwargs(aim_kwargs: Mapping[str, Any] | None, n_attrs: int) -> dict[str, Any]:
     """Resolve AIM kwargs, applying optional `degree_by_dim` thresholds and stripping it."""
     resolved = dict(aim_kwargs or {})
+    by_dim = resolved.pop("degree_by_dim", None)
+    if isinstance(by_dim, Mapping) and by_dim:
+        matching = [
+            (int(thr), int(deg))
+            for thr, deg in by_dim.items()
+            if int(n_attrs) >= int(thr)
+        ]
+        if matching:
+            _, chosen_deg = max(matching, key=lambda item: item[0])
+            resolved["degree"] = chosen_deg
+    return resolved
+
+
+def resolve_privbayes_kwargs(
+    privbayes_kwargs: Mapping[str, Any] | None, n_attrs: int
+) -> dict[str, Any]:
+    """Resolve PrivBayes kwargs, applying optional `degree_by_dim` thresholds and stripping it."""
+    resolved = dict(privbayes_kwargs or {})
     by_dim = resolved.pop("degree_by_dim", None)
     if isinstance(by_dim, Mapping) and by_dim:
         matching = [
@@ -265,9 +422,9 @@ def write_structure_json(path: Path, payload: Mapping[str, Any]) -> None:
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.stem}_", suffix=".tmp", dir=str(path.parent))
     tmp_path = Path(tmp_name)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
             json.dump(payload, f, indent=2, allow_nan=False)
-        os.replace(tmp_path, path)
+        atomic_replace_with_retry(tmp_path, path)
     except Exception:
         if tmp_path.exists():
             tmp_path.unlink(missing_ok=True)
@@ -282,7 +439,7 @@ def load_existing_csv(
     col_list = list(columns)
     if not csv_path.is_file() or csv_path.stat().st_size == 0:
         return pd.DataFrame(columns=col_list)
-    df = pd.read_csv(csv_path)
+    df = pd.read_csv(csv_path, encoding="utf-8")
     missing_cols = [c for c in col_list if c not in df.columns]
     if missing_cols:
         raise ValueError(
@@ -322,7 +479,13 @@ def merge_and_save_csv(
     elif new_df.empty:
         combined = existing_df.copy()
     else:
-        combined = pd.concat([existing_df, new_df], ignore_index=True)
+        kept_existing = existing_df
+        if "run_id" in existing_df.columns and "run_id" in new_df.columns:
+            replaced_ids = set(new_df["run_id"].astype(str))
+            kept_existing = existing_df[
+                ~existing_df["run_id"].astype(str).isin(replaced_ids)
+            ]
+        combined = pd.concat([kept_existing, new_df], ignore_index=True)
 
     if not combined.empty:
         combined = combined.drop_duplicates(
@@ -340,9 +503,9 @@ def merge_and_save_csv(
     )
     tmp_path = Path(tmp_name)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
             combined.to_csv(f, index=False)
-        os.replace(tmp_path, csv_path)
+        atomic_replace_with_retry(tmp_path, csv_path)
     except Exception:
         if tmp_path.exists():
             tmp_path.unlink(missing_ok=True)
@@ -389,13 +552,44 @@ def is_run_cached(
     structures_dir: Path,
     cached_run_ids: set[str],
     overwrite: bool,
+    *,
+    expected_config_hash: str | None = None,
 ) -> bool:
-    """Return True iff run_id has both its structure JSON and CSV rows and overwrite is False."""
-    return (
-        not overwrite
-        and (structures_dir / f"{run_id}.json").is_file()
-        and run_id in cached_run_ids
-    )
+    """Return True iff run_id has matching structure JSON + CSV rows and overwrite is False."""
+    if overwrite or run_id not in cached_run_ids:
+        return False
+    json_path = structures_dir / f"{run_id}.json"
+    if not json_path.is_file():
+        return False
+    if expected_config_hash is None:
+        return True
+    try:
+        payload = json.loads(json_path.read_text(encoding="utf-8"))
+    except Exception:
+        return False
+    return str(payload.get("config_hash", "")) == str(expected_config_hash)
+
+
+def load_cached_structure_json(
+    json_path: Path,
+    *,
+    expected_config_hash: str | None = None,
+) -> dict[str, Any] | None:
+    """Load `structure` dict from a cached JSON file if config_hash matches."""
+    if not json_path.is_file():
+        return None
+    try:
+        payload = json.loads(json_path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if expected_config_hash is not None and str(payload.get("config_hash", "")) != str(
+        expected_config_hash
+    ):
+        return None
+    struct = payload.get("structure")
+    if isinstance(struct, Mapping):
+        return dict(struct)
+    return dict(payload) if isinstance(payload, Mapping) else None
 
 
 def build_synthesizer(
@@ -417,12 +611,16 @@ def build_synthesizer(
         return AIM(**ak)
     if key == "privci_aim":
         return PrivCIAIM(admission_mode="sep", **ak)
+    if key == "privci_aim_planned":
+        return PrivCIAIMPlanned(**ak)
     if key == "privci_aim_direct_only":
         return PrivCIAIM(admission_mode="direct_only", **ak)
     if key == "privci_aim_triangulated":
         return PrivCIAIM(admission_mode="triangulated", **ak)
     if key == "aim+repair":
         return PostRepairSynthesizer(AIM(**ak), method="optimal")
+    if key == "aim+repair_c3":
+        return PostRepairSynthesizer(AIM(**ak), method="optimal", cycles=3)
     if key == "aim+decouple":
         return PostRepairSynthesizer(AIM(**ak), method="decouple")
     if key == "mst":
@@ -431,6 +629,8 @@ def build_synthesizer(
         return PrivCIMST(**mk)
     if key == "mst+repair":
         return PostRepairSynthesizer(MST(**mk), method="optimal")
+    if key == "mst+repair_c3":
+        return PostRepairSynthesizer(MST(**mk), method="optimal", cycles=3)
     if key == "mst+decouple":
         return PostRepairSynthesizer(MST(**mk), method="decouple")
     if key == "privbayes":
@@ -441,6 +641,8 @@ def build_synthesizer(
         return PrivCIPrivBayes(admission_mode="moral", **pbk)
     if key == "privbayes+repair":
         return PostRepairSynthesizer(PrivBayes(**pbk), method="optimal")
+    if key == "privbayes+repair_c3":
+        return PostRepairSynthesizer(PrivBayes(**pbk), method="optimal", cycles=3)
     if key == "privbayes+decouple":
         return PostRepairSynthesizer(PrivBayes(**pbk), method="decouple")
     if key == "privcir":
@@ -451,7 +653,8 @@ def build_synthesizer(
     raise ValueError(
         f"Unknown method {method!r}. Available in registry: "
         "['aim', 'privci_aim', 'privci_aim_direct_only', 'privci_aim_triangulated', "
-        "'aim+repair', 'aim+decouple', 'mst', 'privci_mst', 'mst+repair', 'mst+decouple', "
+        "'aim+repair', 'aim+repair_c3', 'aim+decouple', 'mst', 'privci_mst', "
+        "'mst+repair', 'mst+repair_c3', 'mst+decouple', "
         "'privbayes', 'privci_privbayes', 'privci_privbayes_moral', "
-        "'privbayes+repair', 'privbayes+decouple', 'privcir', 'prefair_g']."
+        "'privbayes+repair', 'privbayes+repair_c3', 'privbayes+decouple', 'privcir', 'prefair_g']."
     )

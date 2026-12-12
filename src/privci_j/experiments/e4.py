@@ -3,10 +3,7 @@
 from __future__ import annotations
 
 import argparse
-from concurrent.futures import ProcessPoolExecutor, as_completed
-import json
-import math
-import os
+from concurrent.futures import as_completed
 from pathlib import Path
 import time
 from typing import Any, Mapping, Sequence
@@ -21,14 +18,18 @@ from privci_j.experiments.common import (
     CSV_COLUMNS,
     base_family,
     build_synthesizer,
+    configure_single_thread_env,
     deterministic_seed_token,
     format_eps_token,
     get_git_commit,
     is_hard_structural,
     is_run_cached,
+    load_cached_structure_json,
     load_existing_csv,
     make_config_hash,
     make_csv_row,
+    make_process_pool,
+    maybe_clear_jax_caches,
     measure_peak_mb_end,
     measure_peak_mb_start,
     merge_and_save_csv,
@@ -38,6 +39,7 @@ from privci_j.experiments.common import (
     resolve_aim_kwargs,
     resolve_config_path,
     resolve_out_dir,
+    resolve_privbayes_kwargs,
     write_structure_json,
 )
 from privci_j.ledger import PrivacyLedger, eps_delta_to_rho
@@ -115,6 +117,7 @@ def _evaluate_and_emit(
     extra_rejections_vs_dsep: int | None,
     config_hash: str,
     git_commit: str,
+    track_memory: bool = True,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     dom: Domain = fold_data.domain
     constraints = fold_data.spec.constraints
@@ -212,7 +215,8 @@ def _evaluate_and_emit(
     _add("rho_spent", "ledger", rho_spent)
     for phase, t_val in timings.items():
         _add("runtime_s", str(phase), float(t_val))
-    _add("peak_mem_mb", "total", float(peak_mem_mb))
+    if track_memory:
+        _add("peak_mem_mb", "total", float(peak_mem_mb))
 
     primary_c_stats = ci_eval["per_constraint"][primary.name]
     payload: dict[str, Any] = {
@@ -329,14 +333,22 @@ def run_e4_cell(
 
     run_ids = {m: _rid(m) for m in method_list}
     uncached = [
-        m for m in method_list if not is_run_cached(run_ids[m], structures_dir, cached, overwrite)
+        m
+        for m in method_list
+        if not is_run_cached(
+            run_ids[m],
+            structures_dir,
+            cached,
+            overwrite,
+            expected_config_hash=config_hash,
+        )
     ]
     if not uncached:
         return [], []
 
     ak = resolve_aim_kwargs(aim_kwargs, len(dom.attrs))
     mk = dict(mst_kwargs or {})
-    pbk = dict(privbayes_kwargs or {})
+    pbk = resolve_privbayes_kwargs(privbayes_kwargs, len(dom.attrs))
     pck = dict(privcir_kwargs or {})
 
     if floor_sim_cache is not None:
@@ -358,12 +370,12 @@ def run_e4_cell(
     unc_structures: dict[str, Mapping[str, Any]] = {}
     for probe in ("privci_aim", "privci_privbayes", "aim", "mst", "privbayes"):
         probe_path = structures_dir / f"{_rid(probe)}.json"
-        if probe not in uncached and probe_path.is_file():
-            with probe_path.open("r", encoding="utf-8") as f:
-                loaded = json.load(f)
-            rej_cache[probe] = int(loaded.get("n_rejected_total", 0))
-            if probe in ("aim", "mst", "privbayes"):
-                unc_structures[probe] = loaded
+        if probe not in uncached:
+            loaded = load_cached_structure_json(probe_path, expected_config_hash=config_hash)
+            if loaded is not None:
+                rej_cache[probe] = int(loaded.get("n_rejected_total", 0))
+                if probe in ("aim", "mst", "privbayes"):
+                    unc_structures[probe] = loaded
 
     all_rows: list[dict[str, Any]] = []
     all_payloads: list[tuple[Path, dict[str, Any]]] = []
@@ -428,6 +440,7 @@ def run_e4_cell(
             extra_rejections_vs_dsep=extra_vs_dsep,
             config_hash=config_hash,
             git_commit=git_commit,
+            track_memory=track_memory,
         )
         all_rows.extend(rows)
         all_payloads.append((structures_dir / f"{rid}.json", payload))
@@ -436,10 +449,7 @@ def run_e4_cell(
 
 
 def _worker_init() -> None:
-    os.environ.setdefault("OMP_NUM_THREADS", "1")
-    os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
-    os.environ.setdefault("MKL_NUM_THREADS", "1")
-    os.environ.setdefault("JAX_PLATFORMS", "cpu")
+    configure_single_thread_env()
 
 
 def _run_cell_worker(task: dict[str, Any]) -> tuple[list[dict[str, Any]], list[tuple[str, dict[str, Any]]]]:
@@ -471,7 +481,9 @@ def _run_cell_worker(task: dict[str, Any]) -> tuple[list[dict[str, Any]], list[t
         overwrite=bool(task["overwrite"]),
         cached_run_ids=set(task["cached_run_ids"]),
         track_memory=bool(task["track_memory"]),
+        opt_ref=task.get("opt_ref"),
     )
+    maybe_clear_jax_caches()
     return rows, [(str(p), pay) for p, pay in payloads]
 
 
@@ -548,7 +560,7 @@ def run_e4(
         set(existing_df["run_id"].astype(str)) if not existing_df.empty else set()
     )
 
-    config_hash = make_config_hash(cfg)
+    config_hash = make_config_hash(cfg, experiment="e4")
     git_commit = get_git_commit(repo_root)
 
     from privci_j.constraints import load_constraints
@@ -571,6 +583,7 @@ def run_e4(
                             structures_dir,
                             cached_run_ids,
                             overwrite,
+                            expected_config_hash=config_hash,
                         )
                         for m in eff_methods
                     )
@@ -582,33 +595,30 @@ def run_e4(
             merge_and_save_csv(csv_path, existing_df, [], columns=E4_CSV_COLUMNS)
         return csv_path
 
-    # Precompute deterministic simulated CMI floors once per needed (dataset, fold)
+    # Precompute deterministic simulated CMI floors and OptRepair reference once per needed (dataset, fold)
     floor_cache: dict[tuple[str, int], dict[str, float]] = {}
+    fold_cache: dict[tuple[str, int], RealFoldData] = {}
+    opt_cache: dict[tuple[str, int], pd.DataFrame] = {}
     needed_folds = sorted({(ds_name, fold) for ds_name, fold, _, _ in tasks})
     for ds_name, fold in needed_folds:
         fd = load_real_fold(cfg, ds_name, fold, n_frac=1.0, seed=0, repo_root=repo_root)
+        fold_cache[(ds_name, fold)] = fd
         floor_cache[(ds_name, fold)] = compute_e4_simulated_floors(
             fd, n_floor_sims=n_floor_sims
         )
+        opt_seed = deterministic_seed_token("e4_opt", ds_name, fold)
+        opt_cache[(ds_name, fold)] = build_opt_repair_reference(
+            fd.train.df,
+            fd.domain,
+            fd.spec.constraints[0],
+            seed=opt_seed,
+            max_exact_cells=0,
+        )
 
+    configure_single_thread_env()
     if workers == 1:
-        fold_cache: dict[tuple[str, int], RealFoldData] = {}
-        opt_cache: dict[tuple[str, int], pd.DataFrame] = {}
         for ds_name, fold, eps_val, seed_val in tasks:
             fkey = (ds_name, fold)
-            if fkey not in fold_cache:
-                fd = load_real_fold(
-                    cfg, ds_name, fold, n_frac=1.0, seed=0, repo_root=repo_root
-                )
-                fold_cache[fkey] = fd
-                opt_seed = deterministic_seed_token("e4_opt", ds_name, fold)
-                opt_cache[fkey] = build_opt_repair_reference(
-                    fd.train.df,
-                    fd.domain,
-                    fd.spec.constraints[0],
-                    seed=opt_seed,
-                    max_exact_cells=0,
-                )
             rows, payloads = run_e4_cell(
                 fold_cache[fkey],
                 methods=target_methods,
@@ -636,6 +646,7 @@ def run_e4(
                 existing_df = merge_and_save_csv(
                     csv_path, existing_df, rows, columns=E4_CSV_COLUMNS
                 )
+            maybe_clear_jax_caches()
     else:
         payload_tasks = [
             {
@@ -649,6 +660,7 @@ def run_e4(
                 "methods": target_methods,
                 "n_floor_sims": n_floor_sims,
                 "floor_sim_cache": floor_cache[(ds_name, fold)],
+                "opt_ref": opt_cache[(ds_name, fold)],
                 "aim_kwargs": aim_kwargs,
                 "mst_kwargs": mst_kwargs,
                 "privbayes_kwargs": privbayes_kwargs,
@@ -662,7 +674,7 @@ def run_e4(
             }
             for ds_name, fold, eps_val, seed_val in tasks
         ]
-        with ProcessPoolExecutor(max_workers=int(workers), initializer=_worker_init) as pool:
+        with make_process_pool(int(workers), initializer=_worker_init) as pool:
             futures = [pool.submit(_run_cell_worker, t) for t in payload_tasks]
             for fut in as_completed(futures):
                 rows, payloads = fut.result()

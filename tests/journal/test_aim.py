@@ -442,3 +442,27 @@ def test_aim_warm_start_clique_pruning_and_dense_d6_no_stall() -> None:
     assert fitted_cliques == expected_maximal
     assert len(fitted_cliques) < len(raw_scopes)
     assert res.timings["fit"] < 30.0
+
+
+def test_aim_lazy_answers_skips_ci_rejected_scopes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """AIM.fit projects candidate answers lazily so CI-rejected scopes are never projected."""
+    ds, dom = _make_proxy_correlated_dataset(n=300, seed=19)
+    c = CISpec(name="main", X=["S"], Y=["O"], Z=["A"])
+
+    projected_cliques: list[tuple[str, ...]] = []
+    orig_project = Dataset.project
+
+    def _spy_project(self_ds, attrs):
+        if isinstance(attrs, str):
+            projected_cliques.append((attrs,))
+        else:
+            projected_cliques.append(tuple(attrs))
+        return orig_project(self_ds, attrs)
+
+    monkeypatch.setattr(Dataset, "project", _spy_project)
+    res = PrivCIAIM(degree=2, rounds=6, max_iters=50, final_iters=50).fit(
+        ds, dom, [c], rho=1.0, seed=0
+    )
+    assert res.structure["n_rejected_total"] > 0
+    assert ("S", "O") not in projected_cliques
+    assert ("O", "S") not in projected_cliques

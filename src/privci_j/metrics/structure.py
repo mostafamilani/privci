@@ -100,7 +100,7 @@ def summarize_structure(
         unc_edges = edges_from_structure(unconstrained_structure)
         summary["jaccard_vs_unconstrained"] = jaccard_edges(edges, unc_edges)
 
-    if real_df is not None and domain is not None and edges:
+    if real_df is not None and domain is not None:
         summary["mi_sum"] = tree_mi_sum(real_df, domain, sorted(edges), base=base)
 
     return summary

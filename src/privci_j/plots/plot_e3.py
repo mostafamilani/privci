@@ -60,6 +60,29 @@ def _ordered_methods(methods: Sequence[str]) -> list[str]:
     return sorted({str(m) for m in methods}, key=lambda m: (rank.get(m, 999), m))
 
 
+def _tint_rgb(base_color: str, white_frac: float) -> tuple[float, float, float]:
+    rgb = mcolors.to_rgb(base_color)
+    t = max(0.0, min(1.0, float(white_frac)))
+    return tuple((1.0 - t) * c + t * 1.0 for c in rgb)
+
+
+def _variant_box_style(method: str) -> tuple[tuple[float, float, float], float, str]:
+    """Return distinct (facecolor, alpha, hatch) across enforcement variants per family."""
+    m = str(method).strip().lower()
+    base_color, _, _ = _method_style(m)
+    if m.startswith("privci_"):
+        return _tint_rgb(base_color, 0.0), 0.85, ""
+    if m == "prefair_g":
+        return _tint_rgb(base_color, 0.15), 0.78, "--"
+    if m == "privcir":
+        return _tint_rgb(base_color, 0.15), 0.78, "xx"
+    if "+repair" in m:
+        return _tint_rgb(base_color, 0.38), 0.82, "//"
+    if "+decouple" in m:
+        return _tint_rgb(base_color, 0.56), 0.82, "\\\\"
+    return _tint_rgb(base_color, 0.75), 0.88, ".."
+
+
 def _shade_by_eps(base_color: str, rank: int, total: int) -> tuple[float, float, float]:
     rgb = mcolors.to_rgb(base_color)
     h, _, _ = colorsys.rgb_to_hls(*rgb)
@@ -136,7 +159,7 @@ def plot_e3_boxplots(
 
             legend_handles = []
             for m_idx, method in enumerate(meth_list):
-                color, _, _ = _method_style(method)
+                face_col, box_alpha, hatch_pat = _variant_box_style(method)
                 offset = (m_idx - (n_m - 1) / 2.0) * box_w
                 positions = []
                 data_groups = []
@@ -162,10 +185,12 @@ def plot_e3_boxplots(
                     manage_ticks=False,
                 )
                 for patch in bp["boxes"]:
-                    patch.set_facecolor(color)
+                    patch.set_facecolor(face_col)
                     patch.set_edgecolor("#222222")
-                    patch.set_alpha(0.80)
+                    patch.set_alpha(box_alpha)
                     patch.set_linewidth(0.8)
+                    if hatch_pat:
+                        patch.set_hatch(hatch_pat)
                 for elem in ("medians", "whiskers", "caps"):
                     for line in bp[elem]:
                         line.set_color("#222222")
@@ -278,16 +303,16 @@ def plot_e3_pareto(
                 )
                 for x_v, y_v, eps_v in zip(xs, ys, mdf["eps"].astype(float)):
                     pt_col = _shade_by_eps(color, eps_rank[eps_v], len(eps_sorted))
-                    ax.scatter(
-                        x_v,
-                        y_v,
-                        s=36,
-                        color=pt_col,
-                        edgecolor=color,
-                        marker=marker,
-                        linewidth=0.8,
-                        zorder=3,
-                    )
+                    scatter_kwargs: dict[str, Any] = {
+                        "s": 36,
+                        "color": pt_col,
+                        "marker": marker,
+                        "linewidth": 0.8,
+                        "zorder": 3,
+                    }
+                    if marker not in ("x", "+", "|", "_"):
+                        scatter_kwargs["edgecolor"] = color
+                    ax.scatter(x_v, y_v, **scatter_kwargs)
                     ax.annotate(
                         f"{eps_v:g}",
                         (x_v, y_v),
@@ -363,14 +388,19 @@ def plot_e3_rho_n2(
             fig, ax = plt.subplots(figsize=(6.8, 4.6))
             for method in meth_list:
                 msub = sub[sub["method"].astype(str) == method]
-                xs = sorted(msub["rho_n2"].unique())
-                means, lows, highs = [], [], []
-                for x_v in xs:
-                    vals = msub[msub["rho_n2"] == x_v]["value"].to_numpy(dtype=np.float64)
+                pts: list[tuple[float, float, float, float]] = []
+                for _, grp in msub.groupby(["eps", "n_frac"], sort=True):
+                    x_v = float(grp["rho_n2"].mean())
+                    vals = grp["value"].to_numpy(dtype=np.float64)
                     m_v, ci = _mean_ci95(vals)
-                    means.append(m_v)
-                    lows.append(max(0.0, m_v - ci))
-                    highs.append(m_v + ci)
+                    pts.append((x_v, m_v, max(0.0, m_v - ci), m_v + ci))
+                if not pts:
+                    continue
+                pts.sort(key=lambda t: t[0])
+                xs = [p[0] for p in pts]
+                means = [p[1] for p in pts]
+                lows = [p[2] for p in pts]
+                highs = [p[3] for p in pts]
 
                 color, ls, marker = _method_style(method)
                 x_arr = np.asarray(xs, dtype=np.float64)
@@ -422,7 +452,7 @@ def generate_e3_plots(
     if not csv_path.is_file():
         raise FileNotFoundError(f"E3 results CSV not found: {csv_path}")
 
-    df = pd.read_csv(csv_path)
+    df = pd.read_csv(csv_path, encoding="utf-8")
     if df.empty:
         raise ValueError(f"E3 results CSV is empty: {csv_path}")
 

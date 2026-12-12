@@ -1,5 +1,24 @@
 """Benchmark loaders and synthetic data generators for PrivCI journal experiments."""
 
+from privci_j.benchmarks.data_quality import (
+    B3_CORRUPTIONS,
+    B3_DEFAULT_SPECS,
+    B3_DEFAULT_STRENGTHS,
+    DataQualityScenario,
+    b3_scenario_name,
+    classify_severity,
+    inject_default_imputation,
+    inject_label_leakage,
+    inject_selection_bias,
+    load_b3_scenario,
+)
+from privci_j.benchmarks.multi_ci import (
+    B2_REAL_CASCADES,
+    MultiCIScenario,
+    generate_b2_synthetic_scenario,
+    load_b2_real_scenario,
+    max_b2_constraints,
+)
 from privci_j.benchmarks.real import (
     RealFoldData,
     load_real_domain,
@@ -7,6 +26,15 @@ from privci_j.benchmarks.real import (
     load_real_fold,
     resolve_dataset_dir,
     resolve_privci_root,
+)
+from privci_j.benchmarks.scalability import (
+    B5Spec,
+    b5_scenario_name,
+    benchmark_admission_overhead,
+    build_b5_constraints,
+    default_b5_scenarios,
+    generate_b5_dataset,
+    parse_b5_spec,
 )
 from privci_j.benchmarks.synthetic import (
     B4Spec,
@@ -20,18 +48,40 @@ from privci_j.benchmarks.synthetic import (
 )
 
 __all__ = [
+    "B2_REAL_CASCADES",
+    "B3_CORRUPTIONS",
+    "B3_DEFAULT_SPECS",
+    "B3_DEFAULT_STRENGTHS",
     "B4Spec",
+    "B5Spec",
+    "DataQualityScenario",
+    "MultiCIScenario",
     "RealFoldData",
     "SyntheticBNModel",
     "SyntheticBenchmarkData",
+    "b3_scenario_name",
     "b4_scenario_name",
+    "b5_scenario_name",
+    "benchmark_admission_overhead",
     "build_b4_model",
+    "build_b5_constraints",
+    "classify_severity",
     "default_b4_scenarios",
+    "default_b5_scenarios",
+    "generate_b2_synthetic_scenario",
     "generate_b4_dataset",
+    "generate_b5_dataset",
+    "inject_default_imputation",
+    "inject_label_leakage",
+    "inject_selection_bias",
+    "load_b2_real_scenario",
+    "load_b3_scenario",
     "load_real_domain",
     "load_real_encoded",
     "load_real_fold",
+    "max_b2_constraints",
     "parse_b4_spec",
+    "parse_b5_spec",
     "resolve_dataset_dir",
     "resolve_privci_root",
 ]

@@ -198,7 +198,7 @@ def test_e3_end_to_end_smoke_caching_and_plots(tmp_path: Path) -> None:
     run_e3(cfg_path, out_dir=out_dir, methods=["privci_privbayes"], overwrite=True)
     assert len(pd.read_csv(csv_path)) == n_initial
 
-    # Disable memory tracking emits 0.0 for peak_mem_mb
+    # Disable memory tracking omits peak_mem_mb rows from CSV
     out_nomem = tmp_path / "out_nomem"
     run_cli_main(
         [
@@ -215,9 +215,8 @@ def test_e3_end_to_end_smoke_caching_and_plots(tmp_path: Path) -> None:
             "--no-track-memory",
         ]
     )
-    df_nm = pd.read_csv(out_nomem / "e3.csv")
-    pm = df_nm[df_nm["metric"] == "peak_mem_mb"]["value"].to_numpy(dtype=np.float64)
-    assert pm.size > 0 and np.all(pm == 0.0)
+    df_nm = pd.read_csv(out_nomem / "e3.csv", encoding="utf-8")
+    assert df_nm[df_nm["metric"] == "peak_mem_mb"].empty
 
     # E3 plots (full + partial subset)
     plot_e3_main(["--results-dir", str(out_dir)])
@@ -276,13 +275,11 @@ def test_e4_end_to_end_certification_ablations_and_plots(tmp_path: Path) -> None
         workers=2,
         track_memory=False,
     )
-    df_w2 = pd.read_csv(out_w2 / "e4.csv")
+    df_w2 = pd.read_csv(out_w2 / "e4.csv", encoding="utf-8")
     fl1 = float(df[df["metric"] == "cmi_floor_sim"]["value"].iloc[0])
     fl2 = float(df_w2[df_w2["metric"] == "cmi_floor_sim"]["value"].iloc[0])
     assert math.isclose(fl1, fl2, rel_tol=0.0, abs_tol=1e-15)
-    assert np.all(
-        df_w2[df_w2["metric"] == "peak_mem_mb"]["value"].to_numpy(dtype=np.float64) == 0.0
-    )
+    assert df_w2[df_w2["metric"] == "peak_mem_mb"].empty
 
     # Verify privci_aim_direct_only triggers model_ci_violated == 1.0 on proxy data
     proxy_fd = _make_synthetic_fold_data()
@@ -354,12 +351,13 @@ def test_e2_privbayes_privcir_hookup_and_no_track_memory(tmp_path: Path) -> None
     out_dir = tmp_path / "e2_out"
 
     csv_path = run_e2(cfg_path, out_dir=out_dir)
-    df = pd.read_csv(csv_path)
+    df = pd.read_csv(csv_path, encoding="utf-8")
     assert tuple(df.columns) == E2_CSV_COLUMNS
     assert set(df["method"]) == set(cfg["e2"]["methods"])
-    assert np.all(
-        df[df["metric"] == "peak_mem_mb"]["value"].to_numpy(dtype=np.float64) == 0.0
-    )
+    assert df[df["metric"] == "peak_mem_mb"].empty
+    # PrivCIR must record mi_sum in E2
+    assert not df[(df["method"] == "privcir") & (df["metric"] == "mi_sum")].empty
+    assert df[(df["method"] == "privbayes+repair") & (df["metric"] == "mi_sum")].empty
     for m in ("privci_privbayes", "privci_privbayes_moral"):
         assert np.all(
             df[(df["method"] == m) & (df["metric"] == "model_cmi")]["value"].to_numpy()

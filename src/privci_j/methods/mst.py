@@ -14,6 +14,7 @@ from mbi import (
     Factor,
     LinearMeasurement,
     estimation,
+    marginal_oracles,
 )
 import numpy as np
 import pandas as pd
@@ -159,10 +160,13 @@ class MST(Synthesizer):
         ledger = PrivacyLedger(rho_budget)
         admission = self._build_admission(dom, constraints)
 
+        admission_time = 0.0
         unary_cliques = [(col,) for col in attrs]
         if admission is not None:
+            t_adm = time.perf_counter()
             for cl in unary_cliques:
                 admission.commit(cl)
+            admission_time += time.perf_counter() - t_adm
 
         # Tiny FP guard ensures the 3 phases never exceed rho_budget + tol.
         rho_safe = rho_budget * (1.0 - 1e-12)
@@ -205,15 +209,22 @@ class MST(Synthesizer):
             log1_c,
             known_total=dp_total,
             iters=self.md_iters_select,
+            marginal_oracle=marginal_oracles.message_passing_stable,
             callback_fn=lambda *_: None,
         )
         fit_time = time.perf_counter() - t_fit_sel_start
 
         t_sel_start = time.perf_counter()
         pairs = list(itertools.combinations(attrs, 2))
+        u_hat = {
+            a: np.asarray(est_init.project((a,)).datavector(), dtype=np.float64)
+            for a in attrs
+        }
+        total_hat = max(1e-12, float(est_init.total))
         weights: dict[tuple[str, str], float] = {}
         for a, b in pairs:
-            xhat = np.asarray(est_init.project((a, b)).datavector(), dtype=np.float64)
+            # est_init only contains 1-way factors, so P(a, b) = P(a) P(b) / total exactly.
+            xhat = np.outer(u_hat[a], u_hat[b]).ravel() / total_hat
             x = np.asarray(data_c.project((a, b)).datavector(), dtype=np.float64)
             weights[(a, b)] = float(np.linalg.norm(x - xhat, 1))
 
@@ -240,21 +251,21 @@ class MST(Synthesizer):
         eps_step = math.sqrt(8.0 * rho_sel / float(max(1, max_edges)))
         selected_edges: list[tuple[str, str]] = []
         n_rejected_per_round: list[int] = []
-        admission_time = 0.0
+        sel_admission_time = 0.0
 
         for step in range(1, max_edges + 1):
             non_cycle = [e for e in pairs if uf_find(e[0]) != uf_find(e[1])]
             if not non_cycle:
                 break
 
-            t_adm = time.perf_counter()
             if admission is not None:
+                t_adm = time.perf_counter()
                 feasible = [e for e in non_cycle if admission.admits(e)]
+                sel_admission_time += time.perf_counter() - t_adm
                 n_rejected = len(non_cycle) - len(feasible)
             else:
                 feasible = non_cycle
                 n_rejected = 0
-            admission_time += time.perf_counter() - t_adm
             n_rejected_per_round.append(n_rejected)
 
             if not feasible:
@@ -270,12 +281,15 @@ class MST(Synthesizer):
             ledger.record_exponential(f"select_edge_{step}", eps_step, count=1)
 
             if admission is not None:
+                t_adm = time.perf_counter()
                 admission.commit(chosen)
+                sel_admission_time += time.perf_counter() - t_adm
 
             uf_union(chosen[0], chosen[1])
             selected_edges.append((chosen[0], chosen[1]))
 
-        select_time = (time.perf_counter() - t_sel_start) - admission_time
+        admission_time += sel_admission_time
+        select_time = max(0.0, (time.perf_counter() - t_sel_start) - sel_admission_time)
 
         # Phase 4: 2-way Gaussian measurements on selected edges (budget: rho_2 if edges else 0)
         t_meas_start = time.perf_counter()
@@ -299,6 +313,7 @@ class MST(Synthesizer):
             log1_c + log2,
             known_total=dp_total,
             iters=self.md_iters_final,
+            marginal_oracle=marginal_oracles.message_passing_stable,
             callback_fn=lambda *_: None,
         )
         fit_time += time.perf_counter() - t_fit_final_start

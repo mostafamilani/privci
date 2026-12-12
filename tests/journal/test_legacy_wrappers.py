@@ -220,3 +220,31 @@ def test_prefair_and_privcir_bounded_dp_sensitivities_and_threshold_std(
         compress_domain=True, threshold_std=1.75, md_iters_select=80, pmd_iters=120
     ).fit(ds, dom, [c], rho=1.0, seed=7)
     assert seen_thresholds == [1.75]
+
+
+def test_privcir_tvd_regularizer_smoke() -> None:
+    """PrivCIR(reg_method='TVD') fits cleanly, reduces CMI, obeys budget, and samples deterministically."""
+    ds, dom = _make_proxy_dataset(n=800, seed=17)
+    c = CISpec(name="main", X=["S"], Y=["O"], Z=["A"])
+
+    res_unreg = PrivCIR(
+        md_iters_select=100, pmd_iters=300, lambda_max=0.0, reg_method="TVD"
+    ).fit(ds, dom, [c], rho=1.5, seed=7)
+    res_tvd1 = PrivCIR(
+        md_iters_select=100, pmd_iters=300, lambda_max=1.0, reg_method="TVD"
+    ).fit(ds, dom, [c], rho=1.5, seed=7)
+    res_tvd2 = PrivCIR(
+        md_iters_select=100, pmd_iters=300, lambda_max=1.0, reg_method="TVD"
+    ).fit(ds, dom, [c], rho=1.5, seed=7)
+
+    assert res_tvd1.structure["reg_method"] == "TVD"
+    res_tvd1.ledger.assert_within_budget()
+    assert res_tvd1.ledger.spent <= 1.5 + 1e-12
+    assert exact_model_cmi(res_tvd1.model, c) < exact_model_cmi(res_unreg.model, c)
+
+    s1 = res_tvd1.sample(120)
+    s2 = res_tvd2.sample(120)
+    assert s1.shape == (120, 4)
+    pd.testing.assert_frame_equal(s1, s2)
+    for col in dom.attrs:
+        assert s1[col].min() >= 0 and s1[col].max() < dom[col]

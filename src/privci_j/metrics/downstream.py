@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 import os
 from typing import Mapping, Sequence
 
 os.environ.setdefault("OMP_NUM_THREADS", "1")
 
-from fairlearn.metrics import demographic_parity_difference, equalized_odds_difference
+from fairlearn.metrics import demographic_parity_difference
 from mbi import Dataset, Domain
 import numpy as np
 import pandas as pd
@@ -59,6 +60,30 @@ def _make_classifier(name: str, seed: int):
             nthread=1,
         )
     raise ValueError(f"Unsupported classifier {name!r}; expected 'lr' or 'xgb'.")
+
+
+def _safe_equalized_odds_difference(
+    y_true: np.ndarray,
+    y_pred: np.ndarray,
+    s_vals: np.ndarray,
+) -> float:
+    """Compute EO gap over non-empty (Y, S) subgroups without NaN or phantom-zero rates."""
+    s_groups = np.unique(s_vals)
+    if s_groups.size < 2:
+        return 0.0
+    gaps: list[float] = []
+    for y_val in (0, 1):
+        y_mask = y_true == y_val
+        if not np.any(y_mask):
+            continue
+        rates: list[float] = []
+        for s in s_groups:
+            mask_ys = y_mask & (s_vals == s)
+            if np.any(mask_ys):
+                rates.append(float(np.mean(y_pred[mask_ys] == 1)))
+        if len(rates) >= 2:
+            gaps.append(max(rates) - min(rates))
+    return float(max(gaps)) if gaps else 0.0
 
 
 def evaluate_downstream(
@@ -134,12 +159,15 @@ def evaluate_downstream(
 
         auc = float(roc_auc_score(y_test, y_prob)) if has_two_test_classes else 0.5
         acc = float(accuracy_score(y_test, y_pred))
-        dp_gap = float(
-            demographic_parity_difference(y_test, y_pred, sensitive_features=s_test)
-        )
-        eo_gap = float(
-            equalized_odds_difference(y_test, y_pred, sensitive_features=s_test)
-        )
+        if np.unique(s_test).size < 2:
+            dp_gap = 0.0
+        else:
+            dp_gap = float(
+                demographic_parity_difference(y_test, y_pred, sensitive_features=s_test)
+            )
+            if not math.isfinite(dp_gap):
+                dp_gap = 0.0
+        eo_gap = _safe_equalized_odds_difference(y_test, y_pred, s_test)
         results[clf_key] = DownstreamResult(
             classifier=clf_key,
             auc=auc,

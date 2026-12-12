@@ -3,12 +3,10 @@
 from __future__ import annotations
 
 from collections import deque
-import inspect
 import math
 from typing import Any, Callable, Mapping, Protocol, Sequence, runtime_checkable
-import warnings
 
-from mbi import Domain
+from mbi import Dataset, Domain, junction_tree
 import numpy as np
 import pandas as pd
 
@@ -155,40 +153,114 @@ class PGMModel:
     ) -> pd.DataFrame:
         if n <= 0:
             raise ValueError(f"n must be > 0, got {n}.")
-        sig = inspect.signature(self.est.synthetic_data)
-        with warnings.catch_warnings():
-            warnings.filterwarnings(
-                "ignore",
-                message=r".*DataFrameGroupBy\.apply operated on the grouping columns.*",
-                category=FutureWarning,
-                module=r"mbi\.markov_random_field",
+        if method != "sample":
+            raise ValueError(
+                f"PGMModel.sample only supports exact multinomial method='sample', got {method!r}."
             )
-            if "method" in sig.parameters:
-                synth = self.est.synthetic_data(rows=int(n), method=method)
+
+        est_dom = _normalize_domain(self.est.domain)
+        raw_cliques = getattr(self.est, "cliques", None)
+        est_cliques = (
+            [tuple(str(a) for a in cl) for cl in raw_cliques]
+            if raw_cliques is not None
+            else [tuple(est_dom.attrs)]
+        )
+
+        jtree, elimination_order = junction_tree.make_junction_tree(est_dom, est_cliques)
+        jt_cliques = [set(cl) for cl in junction_tree.maximal_cliques(jtree)]
+        order = list(elimination_order[::-1])
+
+        n_int = int(n)
+        used: set[str] = set()
+        cols_data: dict[str, np.ndarray] = {}
+        max_u = float(np.nextafter(1.0, 0.0))
+        max_chunk_elems = 4_000_000
+
+        for col in order:
+            proj = tuple(
+                sorted(used.intersection(set().union(*(cl for cl in jt_cliques if col in cl))))
+            )
+            used.add(col)
+            k_col = int(est_dom[col])
+            marg = np.asarray(
+                self.est.project(proj + (col,)).datavector(flatten=False),
+                dtype=np.float64,
+            )
+            u = rng.random(n_int) if rng is not None else np.random.random(n_int)
+            u = np.minimum(u, max_u)
+
+            if len(proj) == 0:
+                p = np.where(np.isfinite(marg), np.clip(marg, 0.0, None), 0.0).reshape(k_col)
+                s = float(p.sum())
+                probs = (
+                    np.full(k_col, 1.0 / float(k_col), dtype=np.float64)
+                    if s <= 0.0
+                    else (p / s)
+                )
+                cdf = np.cumsum(probs, dtype=np.float64)
+                cdf /= cdf[-1]
+                if n_int * k_col <= max_chunk_elems:
+                    cols_data[col] = np.argmax(u[:, None] < cdf[None, :], axis=1).astype(np.int64)
+                else:
+                    chunk = max(1, max_chunk_elems // max(1, k_col))
+                    out_col = np.empty(n_int, dtype=np.int64)
+                    for start in range(0, n_int, chunk):
+                        end = min(n_int, start + chunk)
+                        out_col[start:end] = np.argmax(
+                            u[start:end, None] < cdf[None, :], axis=1
+                        )
+                    cols_data[col] = out_col
             else:
-                synth = self.est.synthetic_data(rows=int(n))
+                proj_dims = tuple(int(est_dom[p]) for p in proj)
+                marg_2d = marg.reshape(-1, k_col)
+                flat_proj = np.ravel_multi_index([cols_data[p] for p in proj], dims=proj_dims)
+                uniq_flat, inv = np.unique(flat_proj, return_inverse=True)
+
+                sub = marg_2d[uniq_flat]
+                sub = np.where(np.isfinite(sub), np.clip(sub, 0.0, None), 0.0)
+                row_sums = sub.sum(axis=1, keepdims=True)
+                bad = row_sums <= 0.0
+                probs = np.where(
+                    bad,
+                    1.0 / float(k_col),
+                    sub / np.where(bad, 1.0, row_sums),
+                )
+                cdf = np.cumsum(probs, axis=1, dtype=np.float64)
+                cdf /= cdf[:, [-1]]
+
+                if n_int * k_col <= max_chunk_elems:
+                    cols_data[col] = np.argmax(u[:, None] < cdf[inv], axis=1).astype(np.int64)
+                else:
+                    chunk = max(1, max_chunk_elems // max(1, k_col))
+                    out_col = np.empty(n_int, dtype=np.int64)
+                    for start in range(0, n_int, chunk):
+                        end = min(n_int, start + chunk)
+                        out_col[start:end] = np.argmax(
+                            u[start:end, None] < cdf[inv[start:end]], axis=1
+                        )
+                    cols_data[col] = out_col
+
+        df = pd.DataFrame({c: cols_data[c] for c in est_dom.attrs})
 
         if undo_compress_fn is not None:
-            synth = undo_compress_fn(synth)
+            synth = undo_compress_fn(Dataset(df, est_dom))
             df = synth.df.copy()
-        else:
-            df = synth.df.copy()
-            if self._supports is not None:
-                for col, sup in self._supports.items():
-                    if col not in df.columns or sup.all():
-                        continue
-                    kept_idx = np.where(sup)[0]
-                    tail_idx = np.where(~sup)[0]
-                    other_code = int(kept_idx.size)
-                    vals = df[col].to_numpy(dtype=np.int64, copy=True)
-                    mask_other = vals == other_code
-                    if mask_other.any() and tail_idx.size > 0:
-                        if rng is not None:
-                            vals[mask_other] = rng.choice(tail_idx, size=int(mask_other.sum()))
-                        else:
-                            vals[mask_other] = np.random.choice(tail_idx, size=int(mask_other.sum()))
-                    vals[~mask_other] = kept_idx[vals[~mask_other]]
-                    df[col] = vals
+        elif self._supports is not None:
+            for col, sup in self._supports.items():
+                if col not in df.columns or sup.all():
+                    continue
+                kept_idx = np.where(sup)[0]
+                tail_idx = np.where(~sup)[0]
+                other_code = int(kept_idx.size)
+                vals = df[col].to_numpy(dtype=np.int64, copy=True)
+                mask_other = vals == other_code
+                if mask_other.any() and tail_idx.size > 0:
+                    if rng is not None:
+                        vals[mask_other] = rng.choice(tail_idx, size=int(mask_other.sum()))
+                    else:
+                        vals[mask_other] = np.random.choice(tail_idx, size=int(mask_other.sum()))
+                vals[~mask_other] = kept_idx[vals[~mask_other]]
+                df[col] = vals
 
         return df.loc[:, list(self._domain.attrs)].reset_index(drop=True)
 
@@ -739,13 +811,18 @@ def cmi_sampling_floor(
     domain: Domain | Mapping[str, int],
     constraint: CISpec,
     n: int,
+    *,
+    base: float = math.e,
 ) -> float:
-    """Return asymptotic expected empirical CMI under CI: (|X|-1)(|Y|-1)|Z| / (2n) in nats."""
+    """Return asymptotic expected empirical CMI under CI: (|X|-1)(|Y|-1)|Z| / (2n) in base units."""
     if n <= 0:
         raise ValueError(f"Sample size n must be > 0, got {n}.")
+    if base <= 0.0 or base == 1.0 or not math.isfinite(base):
+        raise ValueError(f"Logarithm base must be finite, > 0, and != 1, got {base!r}.")
     dom = _normalize_domain(domain)
     constraint.validate(dom.attrs)
     card_x = dom.size(constraint.X)
     card_y = dom.size(constraint.Y)
     card_z = dom.size(constraint.Z) if len(constraint.Z) > 0 else 1
-    return float((card_x - 1) * (card_y - 1) * card_z) / (2.0 * float(n))
+    floor_nats = float((card_x - 1) * (card_y - 1) * card_z) / (2.0 * float(n))
+    return floor_nats if base == math.e else floor_nats / math.log(base)

@@ -126,4 +126,172 @@ e4:
     degree: 250
     lambda_max: 1.0
 
-output_dir: results/journal
+e5:
+  methods:
+    - privci_mst
+    - mst+repair
+    - mst+repair_c3
+    - mst+decouple
+    - mst
+    - privci_aim
+    - aim+repair
+    - aim+repair_c3
+    - aim+decouple
+    - aim
+    - privci_privbayes
+    - privbayes+repair
+    - privbayes+repair_c3
+    - privbayes+decouple
+    - privbayes
+    - prefair_g
+    - privcir
+  datasets: [german, law, b2_syn]
+  folds: [1]
+  n_constraints: [1, 2, 3, 5]
+  eps: [1.0]
+  delta: 1.0e-9
+  seeds: [0, 1]
+  classifiers: [lr]
+  b2_syn:
+    n: 2000
+    n_test: 500
+    k: 2
+    n_protected: 5
+    proxy_strength: 0.75
+    corr_strength: 0.80
+  track_memory: true
+  aim:
+    degree: 3
+    degree_by_dim:
+      10: 2
+    rounds: 16
+    max_cells: 10000
+    max_iters: 250
+  mst:
+    md_iters_select: 1000
+    md_iters_final: 3000
+  privbayes:
+    degree: 2
+    noise_mechanism: gaussian
+  privcir:
+    md_iters_select: 1000
+    pmd_iters: 2000
+    cmi_ratio: 0.1
+    degree: 250
+    lambda_max: 1.0
+
+e6:
+  n_frac: 1.0
+  alpha: 0.05
+  granularities: [unit, per_dataset_unit, fold_agg, cell_agg]
+
+e7:
+  methods:
+    - privci_mst
+    - mst+repair
+    - mst
+    - privci_aim
+    - aim+repair
+    - aim
+    - privci_privbayes
+    - privbayes+repair
+    - privbayes
+    - prefair_g
+    - privcir
+  datasets: [adult, law]
+  corruptions: [label_leakage, default_imputation, selection_bias]
+  strengths_by_corruption:
+    label_leakage: [0.3]
+    default_imputation: [0.5]
+    selection_bias: [0.5]
+  folds: [1]
+  eps: [0.5, 5.0]
+  delta: 1.0e-9
+  seeds: [0, 1]
+  classifiers: [lr]
+  track_memory: true
+  aim:
+    degree: 3
+    degree_by_dim:
+      10: 2
+    rounds: 24
+    max_cells: 10000
+    max_iters: 250
+  mst:
+    md_iters_select: 1000
+    md_iters_final: 3000
+  privbayes:
+    degree: 2
+    noise_mechanism: gaussian
+  privcir:
+    md_iters_select: 1000
+    pmd_iters: 2000
+    cmi_ratio: 0.1
+    degree: 250
+    lambda_max: 1.0
+
+e8:
+  benchmark: all
+  datasets: [adult, compas]
+  folds: [1]
+  eps: [0.5, 5.0]
+  delta: 1.0e-9
+  seeds: [0, 1, 2]
+  classifiers: [lr]
+  b4_n: 1000
+  b4_scenarios:
+    - {a: 0.0, b: 0.0, c: 0.0, m: 1, k: 2, d: 6}
+    - {a: 0.4, b: 0.4, c: 0.0, m: 1, k: 2, d: 6}
+    - {a: 0.8, b: 0.8, c: 0.0, m: 1, k: 2, d: 6}
+  track_memory: true
+  aim:
+    degree: 3
+    degree_by_dim:
+      10: 2
+    max_cells: 10000
+    max_iters: 500
+
+e9:
+  methods:
+    - privci_mst
+    - mst
+    - privci_aim
+    - aim
+    - privci_privbayes
+    - privbayes
+  eps: [1.0]
+  delta: 1.0e-9
+  seeds: [0, 1]
+  track_memory: false
+  scenarios:
+    - {d: 10, k: 2, n: 5000, n_constraints: 1, sweep: dim}
+    - {d: 20, k: 2, n: 5000, n_constraints: 1, sweep: anchor}
+    - {d: 50, k: 2, n: 5000, n_constraints: 1, sweep: dim}
+    - {d: 20, k: 2, n: 5000, n_constraints: 3, sweep: constraints}
+    - {d: 20, k: 2, n: 5000, n_constraints: 5, sweep: constraints}
+    - {d: 10, k: 4, n: 5000, n_constraints: 1, sweep: card}
+    - {d: 20, k: 2, n: 1000, n_constraints: 1, sweep: n}
+    - {d: 20, k: 2, n: 10000, n_constraints: 1, sweep: n}
+  admission_microbench:
+    d_list: [10, 20, 50, 100]
+    n_constraints_list: [1, 2, 3, 5]
+    n_queries: 200
+  aim:
+    degree: 2
+    degree_by_dim:
+      10: 2
+    rounds: 32
+    max_dim: 20
+    max_cells: 10000
+    max_model_size: 40.0
+    max_iters: 200
+  mst:
+    md_iters_select: 500
+    md_iters_final: 2000
+  privbayes:
+    degree: 2
+    degree_by_dim:
+      50: 1
+    noise_mechanism: gaussian
+
+output_dir: results/journal_fast

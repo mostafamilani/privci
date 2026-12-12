@@ -16,6 +16,14 @@ import pandas as pd
 
 from privci_j.plots.plot_crossover import _METHOD_LABELS, _mean_ci95, _method_style
 
+_CERT_LABELS: dict[str, str] = {
+    **_METHOD_LABELS,
+    "privci_aim": "PrivCI-AIM (SepIndex)",
+    "privci_aim_triangulated": "PrivCI-AIM (triangulated)",
+    "privci_aim_direct_only": "PrivCI-AIM (direct-only)",
+    "privci_aim_planned": "PrivCI-AIM (planned)",
+}
+
 
 def _save_fig(
     fig: plt.Figure,
@@ -94,7 +102,7 @@ def plot_model_vs_table_cmi(
                 color=color,
                 marker=marker,
                 alpha=0.75,
-                label=_METHOD_LABELS.get(method, method),
+                label=_CERT_LABELS.get(method, method),
                 zorder=3,
             )
 
@@ -209,7 +217,7 @@ def plot_violation_rates(
     methods = list(by_m.index.astype(str))
     rates = by_m.to_numpy(dtype=np.float64) * 100.0
     colors = [_method_style(m)[0] for m in methods]
-    labels = [_METHOD_LABELS.get(m, m) for m in methods]
+    labels = [_CERT_LABELS.get(m, m) for m in methods]
 
     fig, ax = plt.subplots(figsize=(max(6.4, 0.65 * len(methods) + 2.0), 4.4))
     x = np.arange(len(methods), dtype=np.float64)
@@ -273,7 +281,7 @@ def plot_ablation_rejections(
     axes_arr = np.atleast_1d(axes).ravel()
     x = np.arange(len(present), dtype=np.float64)
     colors = [_method_style(m)[0] for m in present]
-    labels = [_METHOD_LABELS.get(m, m) for m in present]
+    labels = [_CERT_LABELS.get(m, m) for m in present]
 
     # Panel 1: mean total rejected candidates
     rej_means, rej_cis = [], []
@@ -283,10 +291,17 @@ def plot_ablation_rejections(
         )
         rej_means.append(m_v)
         rej_cis.append(ci)
+    rej_m_arr = np.asarray(rej_means, dtype=np.float64)
+    rej_c_arr = np.asarray(rej_cis, dtype=np.float64)
+    rej_yerr = (
+        np.vstack([np.minimum(np.maximum(rej_m_arr, 0.0), rej_c_arr), rej_c_arr])
+        if np.any(rej_c_arr > 0.0)
+        else None
+    )
     axes_arr[0].bar(
         x,
         rej_means,
-        yerr=rej_cis if any(c > 0.0 for c in rej_cis) else None,
+        yerr=rej_yerr,
         capsize=3,
         color=colors,
         edgecolor="#222222",
@@ -307,10 +322,17 @@ def plot_ablation_rejections(
             )
             tvd_means.append(m_v)
             tvd_cis.append(ci)
+        tvd_m_arr = np.asarray(tvd_means, dtype=np.float64)
+        tvd_c_arr = np.asarray(tvd_cis, dtype=np.float64)
+        tvd_yerr = (
+            np.vstack([np.minimum(np.maximum(tvd_m_arr, 0.0), tvd_c_arr), tvd_c_arr])
+            if np.any(tvd_c_arr > 0.0)
+            else None
+        )
         axes_arr[1].bar(
             x,
             tvd_means,
-            yerr=tvd_cis if any(c > 0.0 for c in tvd_cis) else None,
+            yerr=tvd_yerr,
             capsize=3,
             color=colors,
             edgecolor="#222222",
@@ -340,7 +362,7 @@ def generate_certification_plots(
     if not csv_path.is_file():
         raise FileNotFoundError(f"E4 results CSV not found: {csv_path}")
 
-    df = pd.read_csv(csv_path)
+    df = pd.read_csv(csv_path, encoding="utf-8")
     if df.empty:
         raise ValueError(f"E4 results CSV is empty: {csv_path}")
 

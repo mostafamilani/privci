@@ -18,6 +18,7 @@ from mbi import (
     marginal_loss,
     marginal_oracles,
 )
+import networkx as nx
 import numpy as np
 import pandas as pd
 from scipy.special import softmax
@@ -29,7 +30,7 @@ from privci_j.methods.base import FitResult, Synthesizer
 from privci_j.models import PGMModel, _normalize_domain
 from privci_j.seeding import set_global_seed
 
-AdmissionMode = Literal["sep", "direct_only", "triangulated"]
+AdmissionMode = Literal["sep", "direct_only", "triangulated", "planned"]
 
 
 def _canonical_clique(
@@ -160,8 +161,177 @@ def exponential_mechanism(
     return keys[idx]
 
 
+def compute_public_planned_sides(
+    domain: Domain,
+    constraints: Sequence[CISpec],
+    workload: Sequence[Any] | None = None,
+    *,
+    max_exact_free: int = 16,
+) -> dict[str, dict[str, str]]:
+    """Choose deterministic L/R sides for free attributes using only public domain & workload.
+
+    Uses zero private data (0 DP cost). On min-cut ties (including symmetric graphs),
+    never trivially isolates Y when free attributes exist, preferring balanced (L, R)
+    splits and keeping Y's highest-capacity non-X neighbors on R.
+    """
+    dom = _normalize_domain(domain)
+    validate_constraints(constraints, dom.attrs)
+    if not constraints:
+        return {}
+
+    raw_wl = (
+        list(workload)
+        if workload is not None and len(workload) > 0
+        else default_workload(dom, degree=2)
+    )
+    attr_index = {a: i for i, a in enumerate(dom.attrs)}
+    pair_caps: dict[tuple[str, str], float] = {}
+    for item in raw_wl:
+        if (
+            isinstance(item, (tuple, list))
+            and len(item) == 2
+            and not isinstance(item[0], (str, bytes))
+            and isinstance(item[1], (int, float, np.number))
+            and not isinstance(item[1], bool)
+        ):
+            cl = _canonical_clique(item[0], attr_index)
+            wt = float(item[1])
+        else:
+            cl = _canonical_clique(item, attr_index)
+            wt = 1.0
+        if wt <= 0.0 or len(cl) < 2:
+            continue
+        for u, v in itertools.combinations(cl, 2):
+            key = (u, v) if u < v else (v, u)
+            pair_caps[key] = pair_caps.get(key, 0.0) + wt / float(max(1, dom.size((u, v))))
+
+    def _cap(u: str, v: str) -> float:
+        key = (u, v) if u < v else (v, u)
+        return float(pair_caps.get(key, 0.0))
+
+    planned: dict[str, dict[str, str]] = {}
+    for c in constraints:
+        free = sorted(c.free_attrs(dom.attrs))
+        if not free:
+            planned[c.name] = {}
+            continue
+
+        x_set = set(c.X)
+        y_set = set(c.Y)
+        z_set = set(c.Z)
+        non_z = [a for a in dom.attrs if a not in z_set]
+
+        # If workload has no multi-way weights on V \ Z, fall back to public 1/|dom(u,v)|.
+        has_pos_cap = any(
+            _cap(u, v) > 0.0 for u, v in itertools.combinations(non_z, 2)
+        )
+        eff_cap = (
+            _cap
+            if has_pos_cap
+            else (lambda u, v: 1.0 / float(max(1, dom.size((u, v)))))
+        )
+
+        m = len(free)
+        if m <= int(max_exact_free):
+            # Precompute pairwise weights between free nodes and X, Y, and other free nodes
+            free_x = [sum(eff_cap(w, x) for x in c.X) for w in free]
+            free_y = [sum(eff_cap(w, y) for y in c.Y) for w in free]
+            free_mat = [
+                [eff_cap(free[i], free[j]) if i != j else 0.0 for j in range(m)]
+                for i in range(m)
+            ]
+            xy_base = sum(eff_cap(x, y) for x in c.X for y in c.Y)
+
+            best_score: tuple[float, int, int, float, tuple[str, ...]] | None = None
+            best_sides: tuple[str, ...] = ()
+            for mask in range(1 << m):
+                in_r = [bool((mask >> i) & 1) for i in range(m)]
+                cut_val = xy_base
+                n_r = 0
+                cap_r_y = 0.0
+                sides_t: list[str] = []
+                for i in range(m):
+                    if in_r[i]:
+                        n_r += 1
+                        sides_t.append("R")
+                        cut_val += free_x[i]
+                        cap_r_y += free_y[i]
+                    else:
+                        sides_t.append("L")
+                        cut_val += free_y[i]
+                for i in range(m):
+                    if in_r[i]:
+                        continue
+                    for j in range(m):
+                        if in_r[j]:
+                            cut_val += free_mat[i][j]
+                n_l = m - n_r
+                # Rank: (min_cut, avoid isolating Y, balanced split, higher R-Y affinity, lex)
+                y_isolated = 1 if n_r == 0 else 0
+                imbalance = abs(n_l - n_r)
+                # Quantize cut_val at 1e-12 to apply tie-breakers cleanly across FP jitter
+                cut_q = round(cut_val * 1e12) / 1e12
+                score = (cut_q, y_isolated, imbalance, -cap_r_y, tuple(sides_t))
+                if best_score is None or score < best_score:
+                    best_score = score
+                    best_sides = tuple(sides_t)
+
+            planned[c.name] = {w: s for w, s in zip(free, best_sides)}
+        else:
+            g = nx.Graph()
+            g.add_nodes_from(non_z)
+            src = "__SRC_X__"
+            snk = "__SNK_Y__"
+            g.add_nodes_from([src, snk])
+            total_w = sum(
+                eff_cap(u, v) for u, v in itertools.combinations(non_z, 2)
+            )
+            inf_cap = max(1.0, total_w * 10.0 + 1.0)
+            for x in c.X:
+                g.add_edge(src, x, capacity=inf_cap)
+            for y in c.Y:
+                g.add_edge(y, snk, capacity=inf_cap)
+            for u, v in itertools.combinations(non_z, 2):
+                w_uv = eff_cap(u, v)
+                if w_uv > 0.0:
+                    g.add_edge(u, v, capacity=w_uv)
+
+            cut1, (s1, t1) = nx.minimum_cut(g, src, snk)
+            cut2, (t2, s2) = nx.minimum_cut(g, snk, src)
+
+            cand1 = {w: ("R" if w in t1 else "L") for w in free}
+            cand2 = {w: ("R" if w in t2 else "L") for w in free}
+            candidates = [cand1]
+            if abs(cut2 - cut1) <= 1e-12:
+                candidates.append(cand2)
+
+            def _cand_key(cmap: Mapping[str, str]) -> tuple[int, int, float, tuple[str, ...]]:
+                r_nodes = [w for w, s in cmap.items() if s == "R"]
+                l_nodes = [w for w, s in cmap.items() if s == "L"]
+                cap_r_y = sum(eff_cap(w, y) for w in r_nodes for y in c.Y)
+                return (
+                    1 if len(r_nodes) == 0 else 0,
+                    abs(len(l_nodes) - len(r_nodes)),
+                    -cap_r_y,
+                    tuple(cmap[w] for w in free),
+                )
+
+            chosen = min(candidates, key=_cand_key)
+            if all(s == "L" for s in chosen.values()):
+                # Guarantee Y is never trivially isolated on symmetric large-d complete graphs
+                best_w = max(
+                    free,
+                    key=lambda w: (sum(eff_cap(w, y) for y in c.Y), w),
+                )
+                chosen = dict(chosen)
+                chosen[best_w] = "R"
+            planned[c.name] = chosen
+
+    return planned
+
+
 class _CIAdmission:
-    """Internal CI admission gate supporting SepIndex and wrong-graph ablations."""
+    """Internal CI admission gate supporting SepIndex, planned sides, and wrong-graph ablations."""
 
     def __init__(
         self,
@@ -169,10 +339,12 @@ class _CIAdmission:
         constraints: Sequence[CISpec],
         *,
         mode: AdmissionMode = "sep",
+        planned_sides: Mapping[str, Mapping[str, str]] | None = None,
     ) -> None:
-        if mode not in ("sep", "direct_only", "triangulated"):
+        if mode not in ("sep", "direct_only", "triangulated", "planned"):
             raise ValueError(
-                f"admission_mode must be 'sep', 'direct_only', or 'triangulated', got {mode!r}."
+                "admission_mode must be 'sep', 'direct_only', 'triangulated', or 'planned', "
+                f"got {mode!r}."
             )
         self.domain = domain
         self.constraints = tuple(constraints)
@@ -185,6 +357,30 @@ class _CIAdmission:
             if mode == "triangulated"
             else None
         )
+        self._planned_sides: dict[str, dict[str, str]] = {}
+        if mode == "planned":
+            if planned_sides is None:
+                raise ValueError("planned_sides must be provided when mode='planned'.")
+            for c in self.constraints:
+                if c.name not in planned_sides:
+                    raise ValueError(
+                        f"planned_sides missing constraint '{c.name}'."
+                    )
+                free = c.free_attrs(domain.attrs)
+                c_map = planned_sides[c.name]
+                norm_map: dict[str, str] = {}
+                for w in free:
+                    if w not in c_map:
+                        raise ValueError(
+                            f"planned_sides['{c.name}'] missing free attribute '{w}'."
+                        )
+                    side = str(c_map[w]).strip().upper()
+                    if side not in ("L", "R"):
+                        raise ValueError(
+                            f"planned_sides['{c.name}']['{w}'] must be 'L' or 'R', got {c_map[w]!r}."
+                        )
+                    norm_map[w] = side
+                self._planned_sides[c.name] = norm_map
 
     def admits(
         self,
@@ -194,6 +390,25 @@ class _CIAdmission:
         cl = tuple(str(a) for a in clique)
         if self.mode == "sep":
             return self._sep_index.admits(cl)
+
+        if self.mode == "planned":
+            for c in self.constraints:
+                z_set = set(c.Z)
+                x_set = set(c.X)
+                y_set = set(c.Y)
+                sides = self._planned_sides[c.name]
+                has_l = False
+                has_r = False
+                for a in cl:
+                    if a in z_set:
+                        continue
+                    if a in x_set or sides.get(a) == "L":
+                        has_l = True
+                    elif a in y_set or sides.get(a) == "R":
+                        has_r = True
+                    if has_l and has_r:
+                        return False
+            return True
 
         if self.mode == "direct_only":
             cl_set = set(cl)
@@ -223,13 +438,15 @@ class _CIAdmission:
             raise ValueError(
                 f"Clique {cl} violates '{self.mode}' CI admission and cannot be committed."
             )
-        if self.mode == "triangulated":
-            # Every triangulated-admissible clique is also scope-graph admissible.
+        if self.mode in ("triangulated", "planned"):
+            # Every triangulated- or planned-admissible clique is also scope-graph admissible.
             self._sep_index.commit(cl)
 
     def side_assignments(self) -> dict[str, dict[str, str]]:
         if self.mode == "direct_only":
             return {}
+        if self.mode == "planned":
+            return {k: dict(v) for k, v in self._planned_sides.items()}
         return self._sep_index.side_assignments()
 
 
@@ -238,13 +455,15 @@ def filter_candidates(
     model: MarkovRandomField,
     size_limit: float,
     admission: MultiSepIndex | _CIAdmission | None = None,
+    timings_out: dict[str, float] | None = None,
 ) -> tuple[dict[tuple[str, ...], float], int]:
     """Filter candidates by CI admission (first, at zero privacy cost) then model size."""
-    admissible: list[tuple[str, ...]] = []
     n_rejected_ci = 0
-
-    for cl in candidates:
-        if admission is not None:
+    ci_time = 0.0
+    if admission is not None:
+        t_ci = time.perf_counter()
+        admissible: list[tuple[str, ...]] = []
+        for cl in candidates:
             ok = (
                 admission.admits(cl)
                 if isinstance(admission, MultiSepIndex)
@@ -253,8 +472,12 @@ def filter_candidates(
             if not ok:
                 n_rejected_ci += 1
                 continue
-        admissible.append(cl)
+            admissible.append(cl)
+        ci_time = time.perf_counter() - t_ci
+    else:
+        admissible = list(candidates)
 
+    t_size = time.perf_counter()
     free_cliques = set(downward_closure(model.cliques))
     existing_cliques = list(model.cliques)
     filtered: dict[tuple[str, ...], float] = {}
@@ -267,6 +490,11 @@ def filter_candidates(
             <= size_limit
         ):
             filtered[cl] = candidates[cl]
+    size_time = time.perf_counter() - t_size
+
+    if timings_out is not None:
+        timings_out["admission"] = ci_time
+        timings_out["size_filter"] = size_time
 
     return filtered, n_rejected_ci
 
@@ -399,6 +627,8 @@ class AIM(Synthesizer):
         self,
         domain: Domain,
         constraints: Sequence[CISpec],
+        *,
+        workload: Sequence[Any] | None = None,
     ) -> _CIAdmission | None:
         return None
 
@@ -429,7 +659,6 @@ class AIM(Synthesizer):
 
         seed_state = set_global_seed(seed)
         ledger = PrivacyLedger(rho_budget)
-        admission = self._build_admission(dom, constraints)
 
         t_init_start = time.perf_counter()
         raw_workload = (
@@ -437,6 +666,9 @@ class AIM(Synthesizer):
             if self.workload is not None
             else default_workload(dom, degree=self.degree, max_cells=self.max_cells)
         )
+        admission = self._build_admission(dom, constraints, workload=raw_workload)
+        if admission is not None and admission.mode == "planned":
+            ledger.record_post_processing("plan_public_sides")
         candidates = compile_workload(raw_workload, domain=dom)
 
         attr_index = {a: i for i, a in enumerate(dom.attrs)}
@@ -451,11 +683,16 @@ class AIM(Synthesizer):
             if not init_cliques:
                 raise ValueError("initial_cliques must not be empty.")
 
+        admission_time = 0.0
+        init_adm_time = 0.0
         if admission is not None:
+            t_adm = time.perf_counter()
             committed_init: list[tuple[str, ...]] = []
             for cl in init_cliques:
                 admission.commit(cl, committed_init)
                 committed_init.append(cl)
+            init_adm_time = time.perf_counter() - t_adm
+            admission_time += init_adm_time
 
         rounds = self.rounds if self.rounds is not None else 16 * len(dom.attrs)
         sigma = math.sqrt(float(rounds) / (0.9 * rho_budget))
@@ -489,13 +726,19 @@ class AIM(Synthesizer):
         )
         fit_time = time.perf_counter() - t_fit_start
 
-        answers = {
-            cl: np.asarray(ds.project(cl).datavector(), dtype=np.float64)
-            for cl in candidates
-        }
-        init_time = (time.perf_counter() - t_init_start) - fit_time
+        answers: dict[tuple[str, ...], np.ndarray] = {}
 
-        admission_time = 0.0
+        def _get_answer(cl_key: tuple[str, ...]) -> np.ndarray:
+            arr = answers.get(cl_key)
+            if arr is None:
+                arr = np.asarray(ds.project(cl_key).datavector(), dtype=np.float64)
+                answers[cl_key] = arr
+            return arr
+
+        init_time = max(
+            0.0, (time.perf_counter() - t_init_start) - fit_time - init_adm_time
+        )
+
         select_time = 0.0
         measure_time = 0.0
         round_scopes: list[tuple[str, ...]] = []
@@ -525,14 +768,16 @@ class AIM(Synthesizer):
 
             size_limit = self.max_model_size * min(1.0, projected_rho / rho_budget)
 
-            t_adm = time.perf_counter()
+            filter_timings: dict[str, float] = {}
             small_candidates, n_rejected_ci = filter_candidates(
                 candidates,
                 model,
                 size_limit,
                 admission=admission,
+                timings_out=filter_timings,
             )
-            admission_time += time.perf_counter() - t_adm
+            admission_time += filter_timings.get("admission", 0.0)
+            select_time += filter_timings.get("size_filter", 0.0)
             n_rejected_per_round.append(n_rejected_ci)
 
             if not small_candidates:
@@ -547,7 +792,7 @@ class AIM(Synthesizer):
             for cand, wgt in small_candidates.items():
                 bias = math.sqrt(2.0 / math.pi) * sigma * float(dom.size(cand))
                 xest = np.asarray(model.project(cand).datavector(), dtype=np.float64)
-                l1_err = float(np.linalg.norm(answers[cand] - xest, 1))
+                l1_err = float(np.linalg.norm(_get_answer(cand) - xest, 1))
                 errors[cand] = float(wgt) * (l1_err - bias)
                 max_weight = max(max_weight, abs(float(wgt)))
 
@@ -563,11 +808,13 @@ class AIM(Synthesizer):
             select_time += time.perf_counter() - t_sel
 
             if admission is not None:
+                t_adm = time.perf_counter()
                 admission.commit(cl, model.cliques)
+                admission_time += time.perf_counter() - t_adm
 
             t_meas = time.perf_counter()
             n_cells = int(dom.size(cl))
-            x = answers[cl]
+            x = _get_answer(cl)
             y = x + seed_state.np_rng.normal(0.0, sigma, size=n_cells)
             ledger.record_gaussian(
                 f"round_{t}_measure", sigma, sensitivity=math.sqrt(2.0), count=1
@@ -672,9 +919,10 @@ class PrivCIAIM(AIM):
         admission_mode: AdmissionMode = "sep",
         **kwargs: Any,
     ) -> None:
-        if admission_mode not in ("sep", "direct_only", "triangulated"):
+        if admission_mode not in ("sep", "direct_only", "triangulated", "planned"):
             raise ValueError(
-                f"admission_mode must be 'sep', 'direct_only', or 'triangulated', got {admission_mode!r}."
+                "admission_mode must be 'sep', 'direct_only', 'triangulated', or 'planned', "
+                f"got {admission_mode!r}."
             )
         super().__init__(**kwargs)
         self.admission_mode: AdmissionMode = admission_mode
@@ -687,5 +935,46 @@ class PrivCIAIM(AIM):
         self,
         domain: Domain,
         constraints: Sequence[CISpec],
+        *,
+        workload: Sequence[Any] | None = None,
     ) -> _CIAdmission:
         return _CIAdmission(domain, constraints, mode=self.admission_mode)
+
+
+class PrivCIAIMPlanned(PrivCIAIM):
+    """PrivCI-AIM ablation using pre-planned L/R free-attribute sides from public inputs."""
+
+    name: str = "privci_aim_planned"
+
+    def __init__(
+        self,
+        *,
+        planned_sides: Mapping[str, Mapping[str, str]] | None = None,
+        **kwargs: Any,
+    ) -> None:
+        kwargs.pop("admission_mode", None)
+        super().__init__(admission_mode="planned", **kwargs)
+        self.planned_sides = (
+            {str(k): {str(a): str(s) for a, s in v.items()} for k, v in planned_sides.items()}
+            if planned_sides is not None
+            else None
+        )
+
+    def _build_admission(
+        self,
+        domain: Domain,
+        constraints: Sequence[CISpec],
+        *,
+        workload: Sequence[Any] | None = None,
+    ) -> _CIAdmission:
+        sides = (
+            self.planned_sides
+            if self.planned_sides is not None
+            else compute_public_planned_sides(domain, constraints, workload)
+        )
+        return _CIAdmission(
+            domain,
+            constraints,
+            mode="planned",
+            planned_sides=sides,
+        )
