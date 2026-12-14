@@ -15,7 +15,13 @@ import numpy as np
 import pandas as pd
 
 from privci_j.plots.plot_crossover import _METHOD_LABELS, _mean_ci95, _method_style
-from privci_j.plots.style import apply_pub_rc, pretty_dataset_label, save_fig as _save_fig
+from privci_j.plots.style import (
+    add_sample_note,
+    apply_pub_rc,
+    maybe_suptitle,
+    pretty_dataset_label,
+    save_fig as _save_fig,
+)
 
 apply_pub_rc()
 
@@ -77,8 +83,24 @@ def plot_model_vs_table_cmi(
             (ds_df["metric"].astype(str) == "cmi_floor_sim")
             & (ds_df["metric_key"].astype(str) == primary_c)
         ]
+        floor_sim_df = ds_df[
+            (ds_df["metric"].astype(str) == "cmi_floor_sim")
+            & (ds_df["metric_key"].astype(str) == primary_c)
+        ]
+        floor_p05_df = ds_df[
+            (ds_df["metric"].astype(str) == "cmi_floor_sim_p05")
+            & (ds_df["metric_key"].astype(str) == primary_c)
+        ]
+        floor_p95_df = ds_df[
+            (ds_df["metric"].astype(str) == "cmi_floor_sim_p95")
+            & (ds_df["metric_key"].astype(str) == primary_c)
+        ]
         cmi_floor_val = float(floor_df["value"].mean()) if not floor_df.empty else None
         cmi_floor_sim_val = float(floor_sim_df["value"].mean()) if not floor_sim_df.empty else None
+        cmi_floor_p05_val = float(floor_p05_df["value"].mean()) if not floor_p05_df.empty else None
+        cmi_floor_p95_val = float(floor_p95_df["value"].mean()) if not floor_p95_df.empty else None
+        use_sim = cmi_floor_sim_val is not None and cmi_floor_sim_val > 0.0
+        active_floor = cmi_floor_sim_val if use_sim else cmi_floor_val
 
         uniq_methods = sorted(merged["method"].astype(str).unique())
         cert_methods = [
@@ -88,7 +110,8 @@ def plot_model_vs_table_cmi(
         ]
         cert_x_map: dict[str, float] = {}
         if cert_methods:
-            log_xs = np.linspace(-12.55, -11.45, len(cert_methods))
+            # Place exact-zero certified points in a dedicated left strip around 1e-12
+            log_xs = np.linspace(-12.35, -11.65, len(cert_methods))
             for m, lx in zip(cert_methods, log_xs):
                 cert_x_map[m] = 10.0 ** float(lx)
 
@@ -97,7 +120,7 @@ def plot_model_vs_table_cmi(
             color, _, marker = _method_style(method)
             raw_x = sub["model_cmi"].to_numpy(dtype=np.float64)
             base_x = cert_x_map.get(method, 1e-12)
-            xs = np.where(raw_x <= 1e-12, base_x, np.clip(raw_x, 1e-12, None))
+            xs = np.where(raw_x <= 1e-12, base_x, np.clip(raw_x, 1e-10, None))
             ys = np.clip(sub["table_cmi"].to_numpy(dtype=np.float64), 1e-12, None)
             ax.scatter(
                 xs,
@@ -114,19 +137,26 @@ def plot_model_vs_table_cmi(
         ax.set_yscale("log")
         ax.relim()
         ax.autoscale_view()
-        x_lo = min(ax.get_xlim()[0], 1.5e-13)
+        x_lo = min(ax.get_xlim()[0], 2.0e-13)
         x_hi = max(ax.get_xlim()[1], 5e-2)
         ax.set_xlim(x_lo, x_hi)
-        ax.axvspan(x_lo, 1e-8, facecolor="#edf7ed", alpha=0.45, zorder=0)
+        ax.axvspan(x_lo, 5e-11, facecolor="#edf7ed", alpha=0.50, zorder=0)
+        # Broken-axis separator band between exact =0 strip and positive log axis
+        ax.axvspan(5e-11, 2e-10, facecolor="white", edgecolor="none", zorder=4)
+        ax.axvline(5e-11, color="#888888", linestyle="-", linewidth=0.7, alpha=0.7, zorder=4)
+        ax.axvline(2e-10, color="#888888", linestyle="-", linewidth=0.7, alpha=0.7, zorder=4)
+        ax.axvspan(2e-10, 1e-8, facecolor="#f4f9f4", alpha=0.35, zorder=0)
         ax.axvspan(1e-8, x_hi, facecolor="#fdecea", alpha=0.35, zorder=0)
+        ax.set_xticks([1e-12, 1e-8, 1e-6, 1e-4, 1e-2])
+        ax.set_xticklabels(["= 0\n(exact)", r"$10^{-8}$", r"$10^{-6}$", r"$10^{-4}$", r"$10^{-2}$"])
         ax.text(
-            3e-13,
+            3.5e-13,
             0.96,
-            "Certified\n(Model CMI ≤ 10⁻⁸)",
+            "Certified\n(Model CMI = 0)",
             transform=ax.get_xaxis_transform(),
             ha="left",
             va="top",
-            fontsize=7.5,
+            fontsize=7.3,
             color="#1e6b34",
         )
         ax.text(
@@ -140,11 +170,12 @@ def plot_model_vs_table_cmi(
             color="#b03a2e",
         )
 
-        # Call out false-safe direct-only points that appear below the sampling floor
-        if cmi_floor_val is not None:
+        # Call out false-safe direct-only points that appear near/below the active floor
+        if active_floor is not None and active_floor > 0.0:
             dir_sub = merged[merged["method"].astype(str) == "privci_aim_direct_only"]
+            floor_thresh = cmi_floor_p95_val if (use_sim and cmi_floor_p95_val is not None) else active_floor * 1.15
             false_safe = dir_sub[
-                (dir_sub["model_cmi"] > 1e-8) & (dir_sub["table_cmi"] <= cmi_floor_val)
+                (dir_sub["model_cmi"] > 1e-8) & (dir_sub["table_cmi"] <= floor_thresh)
             ]
             if not false_safe.empty:
                 fx = float(false_safe["model_cmi"].median())
@@ -170,7 +201,27 @@ def plot_model_vs_table_cmi(
             label=r"Certification threshold ($10^{-8}$)",
             zorder=2,
         )
-        if cmi_floor_val is not None and cmi_floor_val > 0.0:
+        if use_sim:
+            if cmi_floor_p05_val is not None and cmi_floor_p95_val is not None:
+                ax.axhspan(
+                    cmi_floor_p05_val,
+                    cmi_floor_p95_val,
+                    facecolor="#c8e6c9",
+                    alpha=0.45,
+                    zorder=0,
+                    label=("Sim. floor (5–95%)" if exact_floor_labels else "Sim. floor (5–95%)"),
+                )
+            lbl_sim = f"Simulated floor ({cmi_floor_sim_val:.2e})" if exact_floor_labels else "Simulated floor"
+            ax.axhline(
+                cmi_floor_sim_val,
+                color="#1e6b34",
+                linestyle="-.",
+                linewidth=1.2,
+                alpha=0.85,
+                label=lbl_sim,
+                zorder=2,
+            )
+        elif cmi_floor_val is not None and cmi_floor_val > 0.0:
             lbl_asym = f"Asymptotic floor ({cmi_floor_val:.2e})" if exact_floor_labels else "Asymptotic floor"
             ax.axhline(
                 cmi_floor_val,
@@ -181,19 +232,8 @@ def plot_model_vs_table_cmi(
                 label=lbl_asym,
                 zorder=2,
             )
-        if cmi_floor_sim_val is not None and cmi_floor_sim_val > 0.0:
-            lbl_sim = f"Simulated floor ({cmi_floor_sim_val:.2e})" if exact_floor_labels else "Simulated floor"
-            ax.axhline(
-                cmi_floor_sim_val,
-                color="#79706e",
-                linestyle="-.",
-                linewidth=1.1,
-                alpha=0.75,
-                label=lbl_sim,
-                zorder=2,
-            )
 
-        ax.set_xlabel(r"Model CMI (nats; exact 0 jittered near $10^{-12}$)", fontsize=9.5)
+        ax.set_xlabel("Exact Model CMI (nats)", fontsize=9.5)
         ax.set_ylabel("Table CMI (nats, log scale)", fontsize=9.5)
         ax.set_title(title, fontsize=10.5)
         ax.grid(True, which="both", linestyle="--", alpha=0.35, zorder=0)
@@ -240,8 +280,9 @@ def plot_model_vs_table_cmi(
         for ax in axes_arr[len(ds_list):]:
             ax.axis("off")
         extra_all: list[Any] = []
-        sup = fig.suptitle("Certification: Exact Model CMI vs. Empirical Table CMI", fontsize=11.5, y=0.99)
-        extra_all.append(sup)
+        sup = maybe_suptitle(fig, "Certification: Exact Model CMI vs. Empirical Table CMI", fontsize=11.5, y=0.99)
+        if sup is not None:
+            extra_all.append(sup)
         if handle_map:
             lbls = list(handle_map.keys())
             leg = fig.legend(
@@ -414,7 +455,7 @@ def plot_ablation_rejections(
             zorder=3,
         )
         if n_cols == 2:
-            axes_arr[1].bar(
+            bars_t = axes_arr[1].bar(
                 x_ds + offset,
                 tvd_diffs_m,
                 width=w * 0.90,
@@ -426,6 +467,19 @@ def plot_ablation_rejections(
                 label=p_lbl.replace("\n", " "),
                 zorder=3,
             )
+            if m_abl == "privci_aim_direct_only":
+                for bar, tvd_d, ci_d in zip(bars_t, tvd_diffs_m, tvd_diffs_ci):
+                    if tvd_d < -1e-4:
+                        axes_arr[1].text(
+                            bar.get_x() + bar.get_width() / 2.0,
+                            tvd_d - ci_d - 0.0005,
+                            "violates CI",
+                            ha="center",
+                            va="top",
+                            fontsize=6.5,
+                            color="#922b21",
+                            fontweight="bold",
+                        )
 
     for ax in axes_arr:
         ax.axhline(0.0, color="#333333", linestyle="-", linewidth=0.9, zorder=2)
@@ -440,7 +494,10 @@ def plot_ablation_rejections(
         axes_arr[1].set_title("Paired Fidelity Cost of Wrong Graph", fontsize=10.5)
 
     handles, lbls = axes_arr[0].get_legend_handles_labels()
-    sup = fig.suptitle("Wrong-Graph & Moral-Graph Ablations (Paired Against Exact Admission)", fontsize=11.5, y=0.99)
+    extra_abl: list[Any] = []
+    sup = maybe_suptitle(fig, "Wrong-Graph & Moral-Graph Ablations (Paired Against Exact Admission)", fontsize=11.5, y=0.99)
+    if sup is not None:
+        extra_abl.append(sup)
     leg = fig.legend(
         handles,
         lbls,
@@ -450,8 +507,9 @@ def plot_ablation_rejections(
         fontsize=8.2,
         frameon=True,
     )
-    fig.tight_layout(rect=(0.0, 0.09, 1.0, 0.93))
-    pdf_p, png_p = _save_fig(fig, out_dir, "certification_ablation_rejections", extra_artists=[sup, leg])
+    extra_abl.append(leg)
+    fig.tight_layout(rect=(0.0, 0.09, 1.0, 0.93 if sup is not None else 0.98))
+    pdf_p, png_p = _save_fig(fig, out_dir, "certification_ablation_rejections", extra_artists=extra_abl)
     return [pdf_p, png_p]
 
 

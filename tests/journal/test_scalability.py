@@ -8,9 +8,11 @@ import time
 import pandas as pd
 import pytest
 
+from privci_j.admission import MultiSepIndex
 from privci_j.benchmarks.real import resolve_privci_root
 from privci_j.benchmarks.scalability import (
     B5Spec,
+    _legacy_path_admits,
     b5_scenario_name,
     benchmark_admission_overhead,
     build_b5_constraints,
@@ -96,6 +98,36 @@ def test_admission_overhead_microbenchmark() -> None:
         assert math.isfinite(row["dsep_us_per_call"]) and row["dsep_us_per_call"] >= 0.0
         # MultiSepIndex union-find admission must remain sub-millisecond even at d=100, |C|=5
         assert row["multi_sep_us_per_call"] < 1000.0
+        if row["d"] <= 20:
+            assert math.isfinite(row["legacy_path_us_per_call"]) and row["legacy_path_us_per_call"] > 0.0
+        else:
+            assert math.isnan(row["legacy_path_us_per_call"])
+
+
+def test_legacy_path_admits_matches_multi_sep_index() -> None:
+    """Verify _legacy_path_admits agrees exactly with MultiSepIndex.admits on random scopes."""
+    import networkx as nx
+    import numpy as np
+
+    attrs = B4Spec_attrs = ("Z", "X", "Y", "W1", "W2", "UX1", "UY1", "N1")
+    constraints = build_b5_constraints(attrs, 3)
+    rng = np.random.default_rng(77)
+
+    for _ in range(5):
+        sep = MultiSepIndex(attrs, constraints)
+        g = nx.Graph()
+        g.add_nodes_from(attrs)
+        for _step in range(15):
+            sz = int(rng.choice([2, 3]))
+            sc = tuple(attrs[i] for i in rng.choice(len(attrs), size=sz, replace=False))
+            expected = sep.admits(sc)
+            actual = _legacy_path_admits(g, sc, constraints)
+            assert actual == expected
+            if expected and rng.random() < 0.6:
+                sep.commit(sc)
+                for i in range(len(sc)):
+                    for j in range(i + 1, len(sc)):
+                        g.add_edge(sc[i], sc[j])
 
 
 def test_b5_synthesizers_multi_ci_bounded_dp_and_determinism() -> None:

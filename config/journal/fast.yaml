@@ -68,6 +68,7 @@ e3:
   delta: 1.0e-9
   seeds: [0, 1, 2]
   classifiers: [lr, xgb]
+  n_floor_sims: 20
   track_memory: true
   aim:
     degree: 3

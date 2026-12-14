@@ -17,6 +17,7 @@ from privci_j.experiments.e1 import E1_CSV_COLUMNS, run_e1
 from privci_j.methods.references import ChowLiu
 from privci_j.metrics.theory import (
     BestSplit,
+    bestsplit_permutation_null,
     bestsplit_waterfall,
     structural_cost,
     tree_structural_cost,
@@ -333,3 +334,31 @@ def test_e1_end_to_end_fast_yaml(tmp_path: Path) -> None:
         for ext in ("pdf", "png"):
             fp = fig_dir / f"{stem}.{ext}"
             assert fp.is_file() and fp.stat().st_size > 0
+    assert {"bestsplit_null", "price_debiased"}.issubset(set(df["metric"]))
+
+
+def test_bestsplit_permutation_null_properties() -> None:
+    """Permutation null isolates finite-sample bias on independent data while preserving strong proxy price."""
+    rng = np.random.default_rng(123)
+    n = 600
+    z = rng.integers(0, 2, size=n)
+    x = rng.integers(0, 2, size=n)
+    y = rng.integers(0, 2, size=n)
+    w_indep = rng.integers(0, 4, size=n)
+    df_ind = pd.DataFrame({"X": x, "Y": y, "Z": z, "W": w_indep})
+    dom_ind = Domain(["X", "Y", "Z", "W"], [2, 2, 2, 4])
+    c = CISpec(name="main", X=["X"], Y=["Y"], Z=["Z"])
+    bs_ind = BestSplit().fit(df_ind, dom_ind, c)
+    n1 = bestsplit_permutation_null(df_ind, dom_ind, bs_ind, n_perms=20, seed=0)
+    n2 = bestsplit_permutation_null(df_ind, dom_ind, bs_ind, n_perms=20, seed=0)
+    assert n1 == n2
+    assert n1["price_debiased"] <= bs_ind.price + 1e-12
+    assert n1["price_debiased"] < 0.02
+
+    w_proxy = np.where(rng.random(n) < 0.9, x, 1 - x)
+    y_proxy = np.where(rng.random(n) < 0.9, w_proxy, 1 - w_proxy)
+    df_prx = pd.DataFrame({"X": x, "Y": y_proxy, "Z": z, "W": w_proxy})
+    dom_prx = Domain(["X", "Y", "Z", "W"], [2, 2, 2, 2])
+    bs_prx = BestSplit().fit(df_prx, dom_prx, c)
+    n_prx = bestsplit_permutation_null(df_prx, dom_prx, bs_prx, n_perms=20, seed=0)
+    assert n_prx["price_debiased"] > 0.05

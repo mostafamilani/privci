@@ -18,7 +18,14 @@ from matplotlib.patches import Patch
 import numpy as np
 import pandas as pd
 
-from privci_j.plots.style import apply_pub_rc, mean_ci95, pretty_dataset_label, save_fig
+from privci_j.plots.style import (
+    apply_pub_rc,
+    is_paper_mode,
+    maybe_suptitle,
+    mean_ci95,
+    pretty_dataset_label,
+    save_fig,
+)
 
 apply_pub_rc()
 
@@ -227,10 +234,18 @@ def plot_dataset_waterfall(
 
     legend_handles = [
         Patch(facecolor="#4c78a8", edgecolor="#222222", label="Repair cost"),
-        Patch(facecolor="#f58518", edgecolor="#222222", label="Proxy on L (X side)"),
-        Patch(facecolor="#54a24b", edgecolor="#222222", label="Proxy on R (Y side)"),
-        Patch(facecolor="#e45756", edgecolor="#222222", label="BestSplit total"),
     ]
+    if any(c == "#f58518" for c in colors):
+        legend_handles.append(
+            Patch(facecolor="#f58518", edgecolor="#222222", label="Proxy on L (X side)")
+        )
+    if any(c == "#54a24b" for c in colors):
+        legend_handles.append(
+            Patch(facecolor="#54a24b", edgecolor="#222222", label="Proxy on R (Y side)")
+        )
+    legend_handles.append(
+        Patch(facecolor="#e45756", edgecolor="#222222", label="BestSplit total")
+    )
     if collapsed_tail:
         legend_handles.append(
             Patch(facecolor="#8c8c8c", edgecolor="#222222", label="Remaining attributes")
@@ -239,6 +254,113 @@ def plot_dataset_waterfall(
     fig.tight_layout()
 
     return save_fig(fig, out_dir, f"price_waterfall_{dataset}")
+
+
+def plot_b4_waterfall_row(
+    df: pd.DataFrame,
+    structures: Mapping[str, dict[str, Any]],
+    out_dir: Path,
+    *,
+    stem: str = "price_waterfall_b4_row",
+) -> tuple[Path, Path] | None:
+    """Plot all B4 proxy-strength waterfalls in one shared-y small-multiple row."""
+    b4_ds = sorted(
+        [ds for ds in df["dataset"].astype(str).unique() if ds.lower().startswith("b4_")],
+        key=_dataset_sort_key,
+    )
+    if len(b4_ds) < 2:
+        return None
+
+    fig, axes = plt.subplots(
+        1,
+        len(b4_ds),
+        figsize=(min(16.5, 3.1 * len(b4_ds) + 0.8), 3.9),
+        sharey=True,
+        squeeze=False,
+    )
+    flat_axes = axes.ravel()
+    legend_map: dict[str, Patch] = {}
+    max_y = 1e-4
+
+    panel_specs: list[tuple[str, list[str], list[float], list[float], list[str], float, float]] = []
+    for ds in b4_ds:
+        sub = df[(df["dataset"] == ds) & (df["method"] == "best_split")]
+        if sub.empty:
+            continue
+        repair_m, _ = _mean_ci95(sub[sub["metric"] == "repair_cost"]["value"].to_numpy(dtype=np.float64))
+        best_m, _ = _mean_ci95(sub[sub["metric"] == "bestsplit_cost"]["value"].to_numpy(dtype=np.float64))
+        side_map = _resolve_side_map(sub, structures)
+        wf_df = sub[sub["metric"] == "waterfall_delta"]
+        attr_stats: list[tuple[str, float, str]] = []
+        for attr in sorted(wf_df["metric_key"].astype(str).unique()):
+            m_v, _ = _mean_ci95(wf_df[wf_df["metric_key"].astype(str) == attr]["value"].to_numpy(dtype=np.float64))
+            attr_stats.append((attr, m_v, side_map.get(attr, "?")))
+        attr_stats.sort(key=lambda item: (-item[1], item[0]))
+        # Keep non-trivial increments + at most 1 representative free attr
+        kept = [it for it in attr_stats if it[1] > 1e-6] or attr_stats[:1]
+
+        labels = ["Repair"]
+        bottoms = [0.0]
+        heights = [repair_m]
+        colors = ["#4c78a8"]
+        running = repair_m
+        for attr, dm, side in kept:
+            labels.append(f"+{attr}\n({side})")
+            bottoms.append(running)
+            heights.append(dm)
+            colors.append("#bab0ac" if dm <= 1e-12 else ("#f58518" if side == "L" else "#54a24b"))
+            running += dm
+        labels.append("BestSplit")
+        bottoms.append(0.0)
+        heights.append(best_m)
+        colors.append("#e45756")
+        max_y = max(max_y, best_m, running)
+        panel_specs.append((ds, labels, bottoms, heights, colors, repair_m, best_m))
+
+    if len(panel_specs) < 2:
+        plt.close(fig)
+        return None
+
+    for ax, (ds, labels, bottoms, heights, colors, rep_m, best_m) in zip(flat_axes, panel_specs):
+        x = np.arange(len(labels), dtype=np.float64)
+        bars = ax.bar(x, heights, bottom=bottoms, color=colors, edgecolor="#222222", linewidth=0.7, width=0.62, zorder=3)
+        for i in range(len(labels) - 2):
+            y_lvl = bottoms[i] + heights[i]
+            ax.plot([x[i] + 0.31, x[i + 1] - 0.31], [y_lvl, y_lvl], color="#555555", linestyle=":", linewidth=0.9, zorder=2)
+        for i, bar in enumerate(bars):
+            top = bottoms[i] + heights[i]
+            val = heights[i]
+            txt = f"{val:.3f}" if i in (0, len(labels) - 1) else f"+{val:.3f}"
+            ax.text(bar.get_x() + bar.get_width() / 2.0, top + 0.02 * max_y, txt, ha="center", va="bottom", fontsize=6.8)
+        ax.set_xticks(x)
+        ax.set_xticklabels(labels, fontsize=7.2)
+        ax.set_ylim(0.0, max_y * 1.18)
+        ax.set_title(f"{_pretty_dataset_label(ds)}\n(Price = {max(0.0, best_m - rep_m):.3f})", fontsize=9.0)
+        ax.grid(axis="y", linestyle="--", alpha=0.35, zorder=0)
+
+        legend_map.setdefault("Repair cost", Patch(facecolor="#4c78a8", edgecolor="#222222", label="Repair cost"))
+        if "#f58518" in colors:
+            legend_map.setdefault("Proxy on L", Patch(facecolor="#f58518", edgecolor="#222222", label="Proxy on L (X side)"))
+        if "#54a24b" in colors:
+            legend_map.setdefault("Proxy on R", Patch(facecolor="#54a24b", edgecolor="#222222", label="Proxy on R (Y side)"))
+        legend_map.setdefault("BestSplit total", Patch(facecolor="#e45756", edgecolor="#222222", label="BestSplit total"))
+
+    flat_axes[0].set_ylabel("CMI (nats)", fontsize=9.5)
+    extra: list[Any] = []
+    sup = maybe_suptitle(fig, "Price of Structure Growth Across Proxy Strengths (B4)", fontsize=11.0, y=0.99)
+    if sup is not None:
+        extra.append(sup)
+    leg = fig.legend(
+        handles=list(legend_map.values()),
+        loc="lower center",
+        bbox_to_anchor=(0.5, 0.0),
+        ncol=len(legend_map),
+        fontsize=8.0,
+        frameon=True,
+    )
+    extra.append(leg)
+    fig.tight_layout(rect=(0.0, 0.11, 1.0, 0.92 if sup is not None else 0.98))
+    return save_fig(fig, out_dir, stem, extra_artists=extra)
 
 
 def _nonneg_yerr(means: Sequence[float], cis: Sequence[float]) -> np.ndarray | None:
@@ -261,12 +383,43 @@ def plot_price_summary(
     sub_df = df
     if benchmark is not None and "benchmark" in df.columns:
         sub_df = df[df["benchmark"].astype(str).str.upper() == str(benchmark).strip().upper()]
-    datasets = sorted(sub_df["dataset"].astype(str).unique(), key=_dataset_sort_key)
-    if not datasets:
+    datasets_raw = sorted(sub_df["dataset"].astype(str).unique(), key=_dataset_sort_key)
+    if not datasets_raw:
         raise ValueError("No datasets found in E1 CSV.")
-    pretty_labels = [_pretty_dataset_label(ds) for ds in datasets]
-    has_real = any(not ds.lower().startswith("b4_") for ds in datasets)
-    has_syn = any(ds.lower().startswith("b4_") for ds in datasets)
+
+    use_debiased = (
+        not sub_df[sub_df["metric"] == "price_debiased"].empty
+        and not sub_df[sub_df["metric"] == "repair_debiased"].empty
+        and not sub_df[sub_df["metric"] == "bestsplit_debiased"].empty
+    )
+    rep_metric = "repair_debiased" if use_debiased else "repair_cost"
+    bs_metric = "bestsplit_debiased" if use_debiased else "bestsplit_cost"
+    price_metric = "price_debiased" if use_debiased else "price"
+
+    # Sort B1 datasets by descending structural price while keeping B4 ordered by proxy strength
+    b1_ds = [d for d in datasets_raw if not d.lower().startswith("b4_")]
+    b4_ds = [d for d in datasets_raw if d.lower().startswith("b4_")]
+    if b1_ds:
+        p_by_ds: dict[str, float] = {}
+        for d in b1_ds:
+            vals = sub_df[(sub_df["dataset"] == d) & (sub_df["method"] == "best_split") & (sub_df["metric"] == price_metric)]["value"].to_numpy(dtype=np.float64)
+            p_by_ds[d] = float(np.mean(vals)) if vals.size else 0.0
+        b1_ds = sorted(b1_ds, key=lambda d: (-p_by_ds.get(d, 0.0), d))
+    datasets = b1_ds + b4_ds
+
+    pretty_labels: list[str] = []
+    for ds in datasets:
+        base_lbl = _pretty_dataset_label(ds)
+        n_vals = sub_df[sub_df["dataset"] == ds]["n_train"].dropna()
+        if not n_vals.empty and not ds.lower().startswith("b4_"):
+            n_mean = int(round(float(n_vals.mean())))
+            n_str = f"{n_mean / 1000:.1f}k" if n_mean >= 1000 and n_mean % 1000 != 0 else (f"{n_mean // 1000}k" if n_mean >= 1000 else str(n_mean))
+            pretty_labels.append(f"{base_lbl}\n(N={n_str})")
+        else:
+            pretty_labels.append(base_lbl)
+
+    has_real = bool(b1_ds)
+    has_syn = bool(b4_ds)
     split_idx = (
         next((i for i, ds in enumerate(datasets) if ds.lower().startswith("b4_")), None)
         if (has_real and has_syn)
@@ -280,9 +433,9 @@ def plot_price_summary(
 
     for ds in datasets:
         sub_bs = sub_df[(sub_df["dataset"] == ds) & (sub_df["method"] == "best_split")]
-        r_m, r_c = _mean_ci95(sub_bs[sub_bs["metric"] == "repair_cost"]["value"].to_numpy(dtype=np.float64))
-        b_m, b_c = _mean_ci95(sub_bs[sub_bs["metric"] == "bestsplit_cost"]["value"].to_numpy(dtype=np.float64))
-        p_m, _ = _mean_ci95(sub_bs[sub_bs["metric"] == "price"]["value"].to_numpy(dtype=np.float64))
+        r_m, r_c = _mean_ci95(sub_bs[sub_bs["metric"] == rep_metric]["value"].to_numpy(dtype=np.float64))
+        b_m, b_c = _mean_ci95(sub_bs[sub_bs["metric"] == bs_metric]["value"].to_numpy(dtype=np.float64))
+        p_m, _ = _mean_ci95(sub_bs[sub_bs["metric"] == price_metric]["value"].to_numpy(dtype=np.float64))
         repair_means.append(r_m)
         repair_cis.append(r_c)
         price_means.append(p_m)
@@ -333,20 +486,20 @@ def plot_price_summary(
     if any(c > 0.0 for c in best_cis):
         ax0.errorbar(x, totals, yerr=_nonneg_yerr(totals, best_cis), fmt="none", ecolor="#111111", capsize=3, zorder=4)
     y0_top = max(totals + [1e-4])
-    for xi, r_v, tot_v, ci_v in zip(x, repair_means, totals, best_cis):
-        if r_v > 1e-4 and tot_v > r_v * 1.15:
-            ax0.text(
-                xi,
-                tot_v + ci_v + 0.02 * y0_top,
-                f"×{tot_v / r_v:.1f}",
-                ha="center",
-                va="bottom",
-                fontsize=7.8,
-                color="#333333",
-            )
+    for xi, p_v, tot_v, ci_v in zip(x, price_means, totals, best_cis):
+        lbl_txt = f"+{p_v:.3f}" if p_v >= 0.001 else "≈0"
+        ax0.text(
+            xi,
+            tot_v + ci_v + 0.02 * y0_top,
+            lbl_txt,
+            ha="center",
+            va="bottom",
+            fontsize=7.6,
+            color="#333333",
+        )
     ax0.set_ylim(0.0, y0_top * 1.18)
     ax0.set_title("(a) Repair Cost vs. Price of Structure", fontsize=10.5)
-    ax0.set_ylabel("CMI (nats)")
+    ax0.set_ylabel("Bias-Corrected CMI (nats)" if use_debiased else "CMI (nats)")
     ax0.set_xticks(x)
     ax0.set_xticklabels(pretty_labels, rotation=22, ha="right")
     ax0.grid(axis="y", linestyle="--", alpha=0.35, zorder=0)
@@ -405,7 +558,7 @@ def plot_price_summary(
     ax2.legend(fontsize=8, loc="lower left", frameon=True)
 
     if benchmark is not None:
-        fig.suptitle(f"Price of Undirected Structure Summary ({benchmark})", fontsize=11.5, y=1.01)
+        maybe_suptitle(fig, f"Price of Undirected Structure Summary ({benchmark})", fontsize=11.5, y=1.01)
     fig.tight_layout()
     return save_fig(fig, out_dir, stem)
 
@@ -443,6 +596,10 @@ def generate_price_plots(
     for ds in target_datasets:
         pdf_p, png_p = plot_dataset_waterfall(df, structures, ds, fig_dir)
         outputs.extend([pdf_p, png_p])
+
+    b4_row = plot_b4_waterfall_row(df[df["dataset"].astype(str).isin(target_datasets)], structures, fig_dir)
+    if b4_row is not None:
+        outputs.extend(b4_row)
 
     sub_df = df[df["dataset"].astype(str).isin(target_datasets)]
     bms = (

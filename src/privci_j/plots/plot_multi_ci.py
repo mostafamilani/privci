@@ -16,7 +16,14 @@ import numpy as np
 import pandas as pd
 
 from privci_j.plots.plot_crossover import _METHOD_LABELS, _mean_ci95, _method_style
-from privci_j.plots.style import apply_pub_rc, pretty_dataset_label, save_fig as _save_fig
+from privci_j.plots.style import (
+    apply_pub_rc,
+    enforcement_style,
+    maybe_suptitle,
+    method_family,
+    pretty_dataset_label,
+    save_fig as _save_fig,
+)
 
 apply_pub_rc()
 
@@ -133,13 +140,117 @@ def plot_e5_utility_vs_constraints(
                 clf_lbl = "LogReg" if clf == "lr" else "XGBoost"
                 panels.append(("auc", clf, f"AUC ({clf_lbl}, higher better)"))
 
+        ordered = _select_plot_methods(ds_df["method"].unique(), methods)
+        avail_fams = [
+            fam
+            for fam in ("mst", "aim", "privbayes")
+            if any(method_family(m) == fam for m in ordered)
+        ]
+        # Facet by family when >= 2 families are present to avoid 14-line spaghetti
+        if len(avail_fams) >= 2:
+            fam_titles = {"mst": "MST Family", "aim": "AIM Family", "privbayes": "PrivBayes Family"}
+            n_rows = len(avail_fams)
+            n_cols = len(panels)
+            fig, axes = plt.subplots(
+                n_rows,
+                n_cols,
+                figsize=(4.6 * n_cols, max(3.6, 2.9 * n_rows)),
+                squeeze=False,
+                sharex=True,
+            )
+            handle_map_f: dict[str, Any] = {}
+            for r_idx, fam in enumerate(avail_fams):
+                fam_ms = [m for m in ordered if method_family(m) == fam]
+                if fam == "mst":
+                    fam_ms.extend(m for m in ordered if m in ("prefair_g", "privcir"))
+                for c_idx, (metric, mkey, ylabel) in enumerate(panels):
+                    ax = axes[r_idx, c_idx]
+                    sub = ds_df[
+                        (ds_df["metric"].astype(str) == metric)
+                        & (ds_df["metric_key"].astype(str) == mkey)
+                    ]
+                    if sub.empty:
+                        ax.set_visible(False)
+                        continue
+                    for m in fam_ms:
+                        msub = sub[sub["method"].astype(str) == m]
+                        if msub.empty:
+                            continue
+                        xs = sorted(msub["n_c"].unique())
+                        ys, ci_vals = [], []
+                        for x in xs:
+                            mu, hw = _mean_ci95(msub[msub["n_c"] == x]["value"].to_numpy(dtype=float))
+                            ys.append(mu)
+                            ci_vals.append(hw)
+                        color, ls, marker = enforcement_style(m)
+                        lw = 1.15 if m in ("mst", "aim", "privbayes") else 1.8
+                        y_arr = np.asarray(ys, dtype=float)
+                        c_arr = np.asarray(ci_vals, dtype=float)
+                        if m.startswith("privci_"):
+                            lbl = "Structural (PrivCI)"
+                        elif m.endswith("+repair_c3"):
+                            lbl = "+Repair (3-cycle)"
+                        elif m.endswith("+repair"):
+                            lbl = "+Repair (1-cycle)"
+                        elif m.endswith("+decouple"):
+                            lbl = "+Decouple"
+                        elif m in ("mst", "aim", "privbayes"):
+                            lbl = "Unconstrained"
+                        elif m == "privcir":
+                            lbl = "PrivCIR (soft, |C|=1 only)"
+                        else:
+                            lbl = _EXTRA_LABELS.get(m, m)
+                        line, = ax.plot(
+                            xs,
+                            y_arr,
+                            color=color,
+                            linestyle=ls,
+                            marker=marker,
+                            markersize=4.8,
+                            linewidth=lw,
+                            label=lbl,
+                        )
+                        handle_map_f.setdefault(lbl, line)
+                        if np.any(c_arr > 0):
+                            ax.fill_between(
+                                xs,
+                                np.maximum(0.0, y_arr - c_arr),
+                                y_arr + c_arr,
+                                color=color,
+                                alpha=0.08,
+                            )
+                    if r_idx == n_rows - 1:
+                        ax.set_xlabel("Number of CI Constraints |C|")
+                    ax.set_ylabel(f"{fam_titles[fam]}\n{ylabel}" if c_idx == 0 else ylabel)
+                    ax.set_xticks(sorted(sub["n_c"].unique()))
+                    ax.grid(True, linestyle=":", alpha=0.45)
+
+            extra: list[Any] = []
+            if handle_map_f:
+                lbls = list(handle_map_f.keys())
+                leg = fig.legend(
+                    [handle_map_f[l] for l in lbls],
+                    lbls,
+                    loc="upper center",
+                    bbox_to_anchor=(0.5, 0.02),
+                    ncol=min(4, len(lbls)),
+                    frameon=True,
+                    fontsize=7.8,
+                )
+                extra.append(leg)
+            title = maybe_suptitle(fig, f"Multi-CI Utility vs. |C|: {ds_pretty}{eps_lbl}", y=0.99)
+            if title is not None:
+                extra.append(title)
+            fig.tight_layout(rect=(0.0, 0.02, 1.0, 0.94 if title is not None else 0.99), w_pad=2.2)
+            outputs.extend(_save_fig(fig, out_dir, f"e5_utility_{ds}{stem_suffix}", extra_artists=extra))
+            continue
+
         fig, axes = plt.subplots(
             1,
             len(panels),
             figsize=(4.9 * len(panels), 4.1),
             squeeze=False,
         )
-        ordered = _select_plot_methods(ds_df["method"].unique(), methods)
 
         for ax, (metric, mkey, ylabel) in zip(axes[0], panels):
             sub = ds_df[
@@ -189,7 +300,7 @@ def plot_e5_utility_vs_constraints(
             ax.grid(True, linestyle=":", alpha=0.45)
 
         handles, labels = axes[0][0].get_legend_handles_labels()
-        extra: list[Any] = []
+        extra = []
         if handles:
             leg = fig.legend(
                 handles,
@@ -201,9 +312,10 @@ def plot_e5_utility_vs_constraints(
                 fontsize=7.8,
             )
             extra.append(leg)
-        title = fig.suptitle(f"Multi-CI Utility vs. |C|: {ds_pretty}{eps_lbl}", y=0.98)
-        extra.append(title)
-        fig.tight_layout(rect=(0.0, 0.02, 1.0, 0.93), w_pad=2.2)
+        title = maybe_suptitle(fig, f"Multi-CI Utility vs. |C|: {ds_pretty}{eps_lbl}", y=0.98)
+        if title is not None:
+            extra.append(title)
+        fig.tight_layout(rect=(0.0, 0.02, 1.0, 0.93 if title is not None else 0.99), w_pad=2.2)
         outputs.extend(_save_fig(fig, out_dir, f"e5_utility_{ds}{stem_suffix}", extra_artists=extra))
 
     return outputs
@@ -267,22 +379,21 @@ def plot_e5_residual_cmi_vs_constraints(
         )
 
         # Panel 1: max excess CMI above sampling floor (or max_table_cmi fallback) vs |C|
+        from matplotlib.lines import Line2D
+
         ax0 = axes[0][0]
         sub, is_excess = _compute_excess_cmi_df(ds_df)
         ordered = _select_plot_methods(sub["method"].unique(), methods)
         y_floor_log = 1e-5
+        any_clipped = False
         for m in ordered:
             msub = sub[sub["method"].astype(str) == m]
             if msub.empty:
                 continue
             xs = sorted(msub["n_c"].unique())
-            ys = [
-                max(
-                    y_floor_log,
-                    float(msub[msub["n_c"] == x]["value"].mean()),
-                )
-                for x in xs
-            ]
+            raw_ys = [float(msub[msub["n_c"] == x]["value"].mean()) for x in xs]
+            ys = [max(y_floor_log, v) for v in raw_ys]
+            clipped_flags = [v <= y_floor_log for v in raw_ys]
             color, ls, marker = _e5_style(m)
             lbl = _EXTRA_LABELS.get(m, m)
             if m == "privcir":
@@ -292,10 +403,36 @@ def plot_e5_residual_cmi_vs_constraints(
                 ys,
                 color=color,
                 linestyle=ls,
-                marker=marker,
-                markersize=5,
                 linewidth=1.8,
                 label=lbl,
+                zorder=2,
+            )
+            for xv, yv, is_clip in zip(xs, ys, clipped_flags):
+                if is_clip:
+                    any_clipped = True
+                if marker in ("x", "+", "|", "_"):
+                    ax0.scatter([xv], [yv], color=color, marker=marker, s=30, zorder=3)
+                else:
+                    ax0.scatter(
+                        [xv],
+                        [yv],
+                        facecolor=("white" if is_clip else color),
+                        edgecolor=color,
+                        marker=marker,
+                        s=32,
+                        linewidth=1.4 if is_clip else 0.8,
+                        zorder=3,
+                    )
+        if any_clipped:
+            ax0.plot(
+                [],
+                [],
+                linestyle="None",
+                marker="o",
+                markerfacecolor="white",
+                markeredgecolor="#333333",
+                markersize=5.5,
+                label="Open marker: ≤ floor (0 excess)",
             )
 
         ax0.set_yscale("log")
@@ -353,12 +490,35 @@ def plot_e5_residual_cmi_vs_constraints(
             for cyc_num, s_end in cyc_bounds.items():
                 if cyc_num < cyc_bounds.index.max():
                     ax1.axvline(float(s_end) + 0.5, color="#555555", linestyle="--", linewidth=1.0, alpha=0.7)
+            # Overlay sampling floor and structural=0 context on conflict panel
+            fl_rows = ds_df[ds_df["metric"].astype(str) == "cmi_floor"]
+            if not fl_rows.empty:
+                fl_val = float(fl_rows["value"].mean())
+                if fl_val > 0.0:
+                    ax1.axhline(
+                        fl_val,
+                        color="#2c3e50",
+                        linestyle=":",
+                        linewidth=1.2,
+                        label=f"Sampling floor ({fl_val:.1e})",
+                    )
+            ax1.text(
+                0.03,
+                0.04,
+                "Structural Model CMI = 0",
+                transform=ax1.transAxes,
+                ha="left",
+                va="bottom",
+                fontsize=7.2,
+                color="#1e6b34",
+                bbox={"facecolor": "#edf7ed", "alpha": 0.85, "edgecolor": "#c8e6c9", "pad": 1.5},
+            )
             ax1.set_yscale("log")
             ax1.set_xlabel("Sequential Repair Step (within cycles)")
             ax1.set_ylabel("Empirical CMI After Each Step (nats)")
             ax1.set_title(f"Intra-Cycle Repair Conflict: {_EXTRA_LABELS.get(chosen_m, chosen_m)} (|C|={max_nc})")
             ax1.grid(True, which="both", linestyle=":", alpha=0.4)
-            ax1.legend(loc="best", fontsize=7.5, frameon=True, ncol=min(2, m_df["c_name"].nunique()))
+            ax1.legend(loc="best", fontsize=7.5, frameon=True, ncol=min(2, m_df["c_name"].nunique() + 1))
         elif not cyc_df.empty:
             ax1 = axes[0][1]
             max_nc = int(cyc_df["n_c"].max())
@@ -395,9 +555,10 @@ def plot_e5_residual_cmi_vs_constraints(
                 fontsize=7.8,
             )
             extra.append(leg)
-        title = fig.suptitle(f"Multi-CI Residual CMI & Repair Conflict: {ds_pretty}{eps_lbl}", y=0.98)
-        extra.append(title)
-        fig.tight_layout(rect=(0.0, 0.02, 1.0, 0.93), w_pad=2.8)
+        title = maybe_suptitle(fig, f"Multi-CI Residual CMI & Repair Conflict: {ds_pretty}{eps_lbl}", y=0.98)
+        if title is not None:
+            extra.append(title)
+        fig.tight_layout(rect=(0.0, 0.02, 1.0, 0.93 if title is not None else 0.99), w_pad=2.8)
         outputs.extend(_save_fig(fig, out_dir, f"e5_cmi_{ds}{stem_suffix}", extra_artists=extra))
 
     return outputs
@@ -411,14 +572,23 @@ def plot_e5_admission_time(
     methods: Sequence[str] | None = None,
     eps_filter: float | None = None,
 ) -> list[Path]:
-    """Plot admission-test runtime (seconds) vs |C| for structural methods."""
+    """Plot admission-test runtime (% of total runtime, or seconds fallback) vs |C|."""
     work = _filter_df(df, datasets, methods)
     if eps_filter is not None and "eps" in work.columns:
         work = work[np.isclose(work["eps"].astype(float), float(eps_filter), atol=1e-9)]
-    adm = work[work["metric"].astype(str) == "runtime_s"]
-    adm = adm[adm["metric_key"].astype(str) == "admission"]
+    rt = work[work["metric"].astype(str) == "runtime_s"]
+    adm = rt[rt["metric_key"].astype(str) == "admission"].copy()
+    tot_rt = rt[rt["metric_key"].astype(str) == "total"][["run_id", "value"]].rename(columns={"value": "total_s"})
     if adm.empty:
         return []
+    use_pct = not tot_rt.empty
+    if use_pct:
+        merged = adm.merge(tot_rt, on="run_id", how="inner")
+        if not merged.empty:
+            merged["value"] = 100.0 * merged["value"].to_numpy(dtype=float) / np.maximum(merged["total_s"].to_numpy(dtype=float), 1e-12)
+            adm = merged
+        else:
+            use_pct = False
 
     outputs: list[Path] = []
     ds_list = sorted(adm["dataset"].astype(str).unique())
@@ -480,7 +650,7 @@ def plot_e5_admission_time(
 
         ax.set_xlabel("Number of CI Constraints |C|")
         if idx % n_cols == 0:
-            ax.set_ylabel("Admission Time (s)")
+            ax.set_ylabel("Admission Time (% of Total Runtime)" if use_pct else "Admission Time (s)")
         ax.set_title(pretty_dataset_label(ds))
         ax.set_xticks(sorted(ds_adm["n_c"].unique()))
         ax.grid(True, linestyle=":", alpha=0.45)
@@ -491,8 +661,9 @@ def plot_e5_admission_time(
     extra: list[Any] = []
     eps_disp = float(adm["eps"].iloc[0]) if "eps" in adm.columns and not adm.empty else None
     eps_lbl = f" ($\\varepsilon={eps_disp:g}$)" if eps_disp is not None else ""
-    sup = fig.suptitle(f"Structural Admission Overhead vs. |C|{eps_lbl}", y=0.99)
-    extra.append(sup)
+    sup = maybe_suptitle(fig, f"Structural Admission Overhead vs. |C|{eps_lbl}", y=0.99)
+    if sup is not None:
+        extra.append(sup)
     if handle_map:
         lbls = list(handle_map.keys())
         leg = fig.legend(
@@ -505,7 +676,7 @@ def plot_e5_admission_time(
             fontsize=8,
         )
         extra.append(leg)
-    fig.tight_layout(rect=(0.0, 0.03, 1.0, 0.94), w_pad=2.2)
+    fig.tight_layout(rect=(0.0, 0.03, 1.0, 0.94 if sup is not None else 0.99), w_pad=2.2)
     outputs.extend(_save_fig(fig, out_dir, "e5_admission_time", extra_artists=extra))
     return outputs
 

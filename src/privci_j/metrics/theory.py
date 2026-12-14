@@ -277,6 +277,125 @@ def bestsplit_waterfall(
     return deltas
 
 
+def _pack_cols_entropy(
+    arr: np.ndarray,
+    cards: Sequence[int],
+    *,
+    base: float = math.e,
+) -> float:
+    """Compute exact unsmoothed empirical entropy H(cols) from an integer matrix (N, C)."""
+    if arr.shape[1] == 0:
+        return 0.0
+    if arr.shape[0] == 0:
+        return 0.0
+    prod = 1
+    can_pack = True
+    for card in cards:
+        c_int = max(1, int(card))
+        if prod > (2**62 - 1) // c_int:
+            can_pack = False
+            break
+        prod *= c_int
+    if can_pack:
+        keys = np.zeros(arr.shape[0], dtype=np.int64)
+        for j, card in enumerate(cards):
+            keys = keys * max(1, int(card)) + arr[:, j]
+        _, counts = np.unique(keys, return_counts=True)
+    else:
+        df_tmp = pd.DataFrame(arr)
+        counts = df_tmp.groupby(list(range(arr.shape[1])), sort=False).size().to_numpy(dtype=np.float64)
+    return entropy_from_probs(counts, base=base)
+
+
+def bestsplit_permutation_null(
+    data: Dataset | pd.DataFrame,
+    domain: Domain | Mapping[str, int],
+    bs: BestSplitResult,
+    *,
+    n_perms: int = 30,
+    seed: int = 0,
+    base: float = math.e,
+) -> dict[str, float]:
+    """Estimate finite-sample plug-in bias of BestSplit and Repair CMI via within-Z permutations.
+
+    Permuting R (which contains Y) independently within each Z stratum leaves H(Z), H(L,Z),
+    H(R,Z), H(X,Z), and H(Y,Z) identically invariant, isolating pure finite-sample bias.
+    """
+    if n_perms < 1:
+        raise ValueError(f"n_perms must be >= 1, got {n_perms!r}.")
+    dom = _normalize_domain(domain)
+    df = data.df if isinstance(data, Dataset) else data
+    if len(df) == 0:
+        raise ValueError("Cannot compute permutation null on an empty table.")
+
+    rng = np.random.default_rng(int(seed))
+    n = len(df)
+
+    h_z = _sparse_entropy(df, bs.Z, domain=dom, base=base)
+    h_lz = _sparse_entropy(df, bs.L + bs.Z, domain=dom, base=base)
+    h_rz = _sparse_entropy(df, bs.R + bs.Z, domain=dom, base=base)
+    h_xz = _sparse_entropy(df, bs.X + bs.Z, domain=dom, base=base)
+    h_yz = _sparse_entropy(df, bs.Y + bs.Z, domain=dom, base=base)
+
+    # Precompute within-Z stratum row index arrays (>1 row only)
+    if len(bs.Z) == 0:
+        strata: list[np.ndarray] = [np.arange(n, dtype=np.int64)] if n > 1 else []
+    else:
+        z_tuples = pd.MultiIndex.from_frame(df.loc[:, list(bs.Z)])
+        z_codes, _ = pd.factorize(z_tuples, sort=False)
+        order = np.argsort(z_codes, kind="mergesort")
+        z_sorted = z_codes[order]
+        splits = np.flatnonzero(np.diff(z_sorted)) + 1
+        strata = [s for s in np.split(order, splits) if s.size > 1]
+
+    # Build integer matrices for (L, Z) + (R) and (X, Z) + (Y)
+    all_cols = list(bs.L) + list(bs.Z) + list(bs.R)
+    all_cards = [int(dom[c]) for c in all_cols]
+    n_lz = len(bs.L) + len(bs.Z)
+    mat_all = df.loc[:, all_cols].to_numpy(dtype=np.int64, copy=True)
+
+    r_cols = list(bs.R)
+    y_in_r_idx = [r_cols.index(y) for y in bs.Y]
+    xz_cols = list(bs.X) + list(bs.Z)
+    xyz_cards = [int(dom[c]) for c in xz_cols] + [int(dom[c]) for c in bs.Y]
+    mat_xz = df.loc[:, xz_cols].to_numpy(dtype=np.int64, copy=False)
+    r_mat = mat_all[:, n_lz:].copy()
+
+    null_bs = np.empty(int(n_perms), dtype=np.float64)
+    null_rep = np.empty(int(n_perms), dtype=np.float64)
+
+    for p_idx in range(int(n_perms)):
+        perm_idx = np.arange(n, dtype=np.int64)
+        for s_idx in strata:
+            perm_idx[s_idx] = rng.permutation(s_idx)
+
+        r_perm = r_mat[perm_idx]
+        mat_all[:, n_lz:] = r_perm
+        h_all_p = _pack_cols_entropy(mat_all, all_cards, base=base)
+        null_bs[p_idx] = max(0.0, float(h_lz + h_rz - h_z - h_all_p))
+
+        y_perm = r_perm[:, y_in_r_idx]
+        mat_xyz = np.hstack([mat_xz, y_perm])
+        h_xyz_p = _pack_cols_entropy(mat_xyz, xyz_cards, base=base)
+        null_rep[p_idx] = max(0.0, float(h_xz + h_yz - h_z - h_xyz_p))
+
+    bs_null_mean = float(np.mean(null_bs))
+    bs_null_p95 = float(np.percentile(null_bs, 95))
+    rep_null_mean = float(np.mean(null_rep))
+    bs_deb = max(0.0, float(bs.bestsplit_cost) - bs_null_mean)
+    rep_deb = max(0.0, float(bs.repair_cost) - rep_null_mean)
+    price_deb = max(0.0, bs_deb - rep_deb)
+
+    return {
+        "bestsplit_null_mean": bs_null_mean,
+        "bestsplit_null_p95": bs_null_p95,
+        "repair_null_mean": rep_null_mean,
+        "bestsplit_debiased": bs_deb,
+        "repair_debiased": rep_deb,
+        "price_debiased": price_deb,
+    }
+
+
 def _canonical_forest_edges(
     attrs: Sequence[str],
     edges: Sequence[tuple[str, str]],

@@ -15,7 +15,7 @@ import numpy as np
 import pandas as pd
 
 from privci_j.plots.plot_crossover import _METHOD_LABELS, _text_color_for_bg
-from privci_j.plots.style import apply_pub_rc, save_fig as _save_fig, short_method_label
+from privci_j.plots.style import apply_pub_rc, maybe_suptitle, save_fig as _save_fig, short_method_label
 
 apply_pub_rc()
 
@@ -74,23 +74,18 @@ def plot_e6_win_tie_loss(
     if not present_metrics:
         return []
 
-    # Curate hypothesis-driven pairs (excluding trivial Struct vs Unconstrained) when present
+    # Curate core hypothesis-driven pairs (within-family struct vs repair/decouple + vs prior work)
     curated_pairs = {
         ("privci_aim", "aim+repair"),
         ("privci_aim", "aim+decouple"),
         ("privci_aim", "prefair_g"),
         ("privci_aim", "privcir"),
-        ("privci_aim", "privci_mst"),
         ("privci_mst", "mst+repair"),
         ("privci_mst", "mst+decouple"),
         ("privci_mst", "prefair_g"),
         ("privci_mst", "privcir"),
         ("privci_privbayes", "privbayes+repair"),
         ("privci_privbayes", "privbayes+decouple"),
-        ("privci_privbayes", "prefair_g"),
-        ("privci_privbayes", "privcir"),
-        ("privci_privbayes", "privci_aim"),
-        ("privci_privbayes", "privci_mst"),
     }
     sub_pairs = {
         (str(a), str(b))
@@ -158,11 +153,15 @@ def plot_e6_win_tie_loss(
         ax.axis("off")
 
     handles, lbls = flat_axes[0].get_legend_handles_labels()
-    sup = fig.suptitle(
-        f"Pairwise Win / Tie / Loss Summary ({chosen_gran}; * p_Holm<0.05, ** p_Holm<0.01)",
+    has_sig = bool((sub["p_better_holm"].astype(float) < 0.05).any()) if not sub.empty else False
+    sig_note = "; * p_Holm<0.05, ** p_Holm<0.01" if has_sig else ""
+    sup = maybe_suptitle(
+        fig,
+        f"Pairwise Win / Tie / Loss Summary ({chosen_gran}{sig_note})",
         fontsize=11,
         y=0.99,
     )
+    extra_wtl: list[Any] = [sup] if sup is not None else []
     leg = fig.legend(
         handles,
         lbls,
@@ -172,8 +171,9 @@ def plot_e6_win_tie_loss(
         fontsize=8.5,
         frameon=True,
     )
-    fig.tight_layout(rect=(0.0, 0.06, 1.0, 0.94))
-    outputs.extend(_save_fig(fig, out_dir, f"e6_win_tie_loss_{chosen_gran}", extra_artists=[sup, leg]))
+    extra_wtl.append(leg)
+    fig.tight_layout(rect=(0.0, 0.06, 1.0, 0.94 if sup is not None else 0.99))
+    outputs.extend(_save_fig(fig, out_dir, f"e6_win_tie_loss_{chosen_gran}", extra_artists=extra_wtl))
     return outputs
 
 
@@ -187,7 +187,7 @@ def plot_e6_metric_heatmap(
         return []
 
     metric_specs = [
-        ("table_cmi", "main", "Table CMI", "lower"),
+        ("table_cmi", "main", "CI Cert.", "lower"),
         ("tvd_k", "2", "2-TVD", "lower"),
         ("tvd_to_opt", "2", "TVD-Opt", "lower"),
         ("workload_err", "all", "Workload", "lower"),
@@ -198,7 +198,8 @@ def plot_e6_metric_heatmap(
     present = [
         ms
         for ms in metric_specs
-        if not summary_df[
+        if (ms[0] == "table_cmi")
+        or not summary_df[
             (summary_df["metric"] == ms[0]) & (summary_df["metric_key"] == ms[1])
         ].empty
     ]
@@ -232,8 +233,30 @@ def plot_e6_metric_heatmap(
     has_constrained = len(constrained_methods) > 0
 
     mat = np.full((len(methods), len(present)), np.nan, dtype=np.float64)
+    cert_labels: list[str] = []
+    cert_colors: list[str] = []
+    has_cert_col = present[0][0] == "table_cmi"
+    if has_cert_col:
+        mod_sub = summary_df[summary_df["metric"] == "model_cmi"]
+        for m in methods:
+            if m in unconstrained_set or m == "privcir":
+                cert_labels.append("✗")
+                cert_colors.append("#fadbd8")
+            elif m.endswith("+repair") or m.endswith("+decouple"):
+                cert_labels.append("≈ floor")
+                cert_colors.append("#d6eaf8")
+            else:
+                m_cmi = mod_sub[mod_sub["method"].astype(str) == m]["mean"]
+                if not m_cmi.empty and float(m_cmi.max()) > 1e-8:
+                    cert_labels.append("✗")
+                    cert_colors.append("#fadbd8")
+                else:
+                    cert_labels.append("✓ (0)")
+                    cert_colors.append("#d5f5e3")
 
     for col_idx, (m_name, m_key, _, direction) in enumerate(present):
+        if m_name == "table_cmi":
+            continue
         sub = summary_df[
             (summary_df["metric"] == m_name) & (summary_df["metric_key"] == m_key)
         ].copy()
@@ -270,6 +293,25 @@ def plot_e6_metric_heatmap(
     masked = np.ma.masked_invalid(mat)
     cmap = plt.get_cmap("YlGnBu_r").with_extremes(bad="#eeeeee")
     im = ax.imshow(masked, cmap=cmap, aspect="auto")
+
+    if has_cert_col:
+        from matplotlib.patches import Rectangle
+
+        for i, (c_lbl, c_bg) in enumerate(zip(cert_labels, cert_colors)):
+            ax.add_patch(
+                Rectangle((-0.5, i - 0.5), 1.0, 1.0, facecolor=c_bg, edgecolor="none", zorder=2)
+            )
+            ax.text(
+                0,
+                i,
+                c_lbl,
+                ha="center",
+                va="center",
+                fontsize=8.0,
+                color="#111111",
+                fontweight="bold",
+                zorder=3,
+            )
 
     ax.set_xticks(np.arange(len(present)))
     ax.set_xticklabels([ms[2] for ms in present], rotation=25, ha="right", fontsize=8.8)

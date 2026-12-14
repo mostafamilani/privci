@@ -19,7 +19,7 @@ import networkx as nx
 import numpy as np
 
 from privci_j.plots.plot_crossover import _METHOD_LABELS
-from privci_j.plots.style import apply_pub_rc, pretty_dataset_label, save_fig as _save_fig
+from privci_j.plots.style import apply_pub_rc, maybe_suptitle, pretty_dataset_label, save_fig as _save_fig
 
 apply_pub_rc()
 
@@ -34,8 +34,12 @@ def _load_structures(structures_dir: Path) -> list[dict[str, Any]]:
     return out
 
 
-def _topological_layout(attrs: Sequence[str], dag_order: Sequence[str] | None, dag_parents: Mapping[str, Sequence[str]]) -> dict[str, tuple[float, float]]:
-    """Compute a deterministic barycenter-sorted layered hierarchical DAG layout."""
+def _topological_layout(
+    attrs: Sequence[str],
+    dag_order: Sequence[str] | None,
+    dag_parents: Mapping[str, Sequence[str]],
+) -> tuple[dict[str, tuple[float, float]], dict[str, int]]:
+    """Compute a staggered barycenter-sorted layered hierarchical DAG layout and layer map."""
     order = list(dag_order) if dag_order else list(attrs)
     layers: dict[str, int] = {}
     for v in order:
@@ -50,6 +54,7 @@ def _topological_layout(attrs: Sequence[str], dag_order: Sequence[str] | None, d
     pos: dict[str, tuple[float, float]] = {}
     x_step = 2.0
     y_step = 1.7
+    single_toggle = 0
     for layer_idx in sorted(by_layer.keys()):
         nodes = by_layer[layer_idx]
         if layer_idx > 0:
@@ -61,10 +66,16 @@ def _topological_layout(attrs: Sequence[str], dag_order: Sequence[str] | None, d
             nodes = sorted(nodes, key=_bary)
         n_nodes = len(nodes)
         y_val = float(max_layer - layer_idx) * y_step
-        for j, node in enumerate(nodes):
-            x_val = (float(j) - float(n_nodes - 1) / 2.0) * x_step
-            pos[node] = (x_val, y_val)
-    return pos
+        if n_nodes == 1:
+            # Stagger consecutive single-node layers horizontally so vertical chains don't occlude skip arcs
+            x_off = -0.65 if (single_toggle % 2 == 0) else 0.65
+            single_toggle += 1
+            pos[nodes[0]] = (x_off, y_val)
+        else:
+            for j, node in enumerate(nodes):
+                x_val = (float(j) - float(n_nodes - 1) / 2.0) * x_step
+                pos[node] = (x_val, y_val)
+    return pos, layers
 
 
 def _role_sets(payload: Mapping[str, Any]) -> tuple[set[str], set[str], set[str]]:
@@ -140,6 +151,10 @@ def plot_dag_comparison(
         if folds:
             matched = [p for p in matched if p.get("fold") is not None and int(p["fold"]) == folds[0]]
 
+    n_trains = sorted({int(p["n_train"]) for p in matched if p.get("n_train") is not None})
+    if len(n_trains) > 1:
+        matched = [p for p in matched if p.get("n_train") is not None and int(p["n_train"]) == n_trains[-1]]
+
     by_method: dict[str, Mapping[str, Any]] = {}
     for p in matched:
         m = str(p["method"]).lower()
@@ -156,7 +171,14 @@ def plot_dag_comparison(
         [axes] if len(panels) == 1 else list(axes)
     )
 
+    unc_edges: set[tuple[str, str]] = set()
+    if "privbayes" in by_method:
+        for ch, ps in (by_method["privbayes"].get("dag_parents") or {}).items():
+            for pa in ps:
+                unc_edges.add((str(pa), str(ch)))
+
     any_colliders = False
+    any_removed = False
     for ax, payload in zip(axes_arr, panels):
         method = str(payload["method"]).lower()
         dag_parents = payload["dag_parents"]
@@ -170,15 +192,18 @@ def plot_dag_comparison(
         g.add_nodes_from(attrs)
         normal_edges: list[tuple[str, str]] = []
         collider_edges: list[tuple[str, str]] = []
+        panel_edges: set[tuple[str, str]] = set()
         for child, pa in dag_parents.items():
             for parent in pa:
-                g.add_edge(parent, child)
+                e_tup = (str(parent), str(child))
+                panel_edges.add(e_tup)
+                g.add_edge(*e_tup)
                 if child in proxy_colliders:
-                    collider_edges.append((parent, child))
+                    collider_edges.append(e_tup)
                 else:
-                    normal_edges.append((parent, child))
+                    normal_edges.append(e_tup)
 
-        pos = _topological_layout(attrs, payload.get("dag_order"), dag_parents)
+        pos, layers = _topological_layout(attrs, payload.get("dag_order"), dag_parents)
         node_colors = []
         edge_colors = []
         linewidths = []
@@ -199,30 +224,56 @@ def plot_dag_comparison(
                 edge_colors.append("#222222")
                 linewidths.append(1.0)
 
-        if normal_edges:
+        removed = sorted(unc_edges - panel_edges) if (unc_edges and method != "privbayes") else []
+        if removed:
+            any_removed = True
+            for r_idx, (u, v) in enumerate(removed):
+                rad = 0.24 if (r_idx % 2 == 0) else -0.24
+                nx.draw_networkx_edges(
+                    g,
+                    pos,
+                    ax=ax,
+                    edgelist=[(u, v)],
+                    edge_color="#d62728",
+                    style="--",
+                    arrows=True,
+                    arrowsize=12,
+                    width=1.45,
+                    alpha=0.80,
+                    connectionstyle=f"arc3,rad={rad}",
+                    node_size=560,
+                )
+
+        def _edge_rad(u: str, v: str, idx: int) -> float:
+            diff = abs(layers.get(v, 0) - layers.get(u, 0))
+            if diff <= 1:
+                return 0.10
+            return 0.28 if (idx % 2 == 0) else -0.28
+
+        for idx_e, e in enumerate(normal_edges):
             nx.draw_networkx_edges(
                 g,
                 pos,
                 ax=ax,
-                edgelist=normal_edges,
+                edgelist=[e],
                 edge_color="#444444",
                 arrows=True,
                 arrowsize=13,
                 width=1.3,
-                connectionstyle="arc3,rad=0.08",
+                connectionstyle=f"arc3,rad={_edge_rad(e[0], e[1], idx_e)}",
                 node_size=560,
             )
-        if collider_edges:
+        for idx_e, e in enumerate(collider_edges):
             nx.draw_networkx_edges(
                 g,
                 pos,
                 ax=ax,
-                edgelist=collider_edges,
+                edgelist=[e],
                 edge_color="#7b2cbf",
                 arrows=True,
                 arrowsize=15,
                 width=2.2,
-                connectionstyle="arc3,rad=0.08",
+                connectionstyle=f"arc3,rad={_edge_rad(e[0], e[1], idx_e)}",
                 node_size=560,
             )
 
@@ -250,7 +301,7 @@ def plot_dag_comparison(
 
         n_rej = int(payload.get("n_rejected_total", 0))
         lbl = _METHOD_LABELS.get(method, method)
-        ax.set_title(f"{lbl}\n(rejected={n_rej}, colliders={len(proxy_colliders)})", fontsize=9.5)
+        ax.set_title(f"{lbl}\n(rejected={n_rej}, proxy colliders={len(proxy_colliders)})", fontsize=9.5)
         ax.margins(x=0.22, y=0.18)
         ax.axis("off")
 
@@ -265,27 +316,34 @@ def plot_dag_comparison(
         legend_handles.append(
             Line2D([0], [0], color="#7b2cbf", linewidth=2.2, label="Collider arc")
         )
+    if any_removed:
+        legend_handles.append(
+            Line2D([0], [0], color="#d62728", linestyle="--", linewidth=1.5, label="Removed edge")
+        )
     eps_raw = panels[0].get("eps")
     eps_part = f", $\\varepsilon$={float(eps_raw):g}" if eps_raw is not None else ""
-    sup = fig.suptitle(
+    sup = maybe_suptitle(
+        fig,
         f"PrivBayes DAG Comparison: {pretty_dataset_label(dataset)} (seed={seed}{eps_part})",
         fontsize=11.5,
         y=0.98,
     )
+    extra_dag: list[Any] = [sup] if sup is not None else []
     leg = fig.legend(
         handles=legend_handles,
         loc="lower center",
         bbox_to_anchor=(0.5, 0.0),
-        ncol=len(legend_handles),
+        ncol=min(7, len(legend_handles)),
         fontsize=8,
         frameon=True,
     )
-    fig.tight_layout(rect=(0.0, 0.10, 1.0, 0.92))
+    extra_dag.append(leg)
+    fig.tight_layout(rect=(0.0, 0.10, 1.0, 0.92 if sup is not None else 0.98))
     return _save_fig(
         fig,
         out_dir,
         f"dag_{dataset}_s{int(seed)}",
-        extra_artists=[sup, leg],
+        extra_artists=extra_dag,
     )
 
 
@@ -303,26 +361,28 @@ def generate_dag_plots(
     seed: int = 0,
     eps: float | None = None,
     fold: int | None = None,
-    benchmark: str | None = "B1",
+    benchmark: str | None = None,
 ) -> list[Path]:
-    """Read structures/*.json and generate PrivBayes DAG comparisons per dataset."""
+    """Read structures/*.json and generate PrivBayes DAG comparisons per dataset (B1 + B4)."""
     res_dir = Path(results_dir)
     structures = _load_structures(res_dir / "structures")
     if not structures:
         return []
 
+    bm_norm = None if benchmark in (None, "", "all", "ALL") else str(benchmark).strip().upper()
     filtered = [
         p
         for p in structures
         if (
             not p.get("experiment")
-            or str(p.get("experiment", "")).lower() in ("e3", "e4")
+            or str(p.get("experiment", "")).lower() in ("e2", "e3", "e4")
         )
         and (
-            benchmark is None
+            bm_norm is None
             or not p.get("benchmark")
-            or str(p.get("benchmark", "")).upper() == str(benchmark).strip().upper()
+            or str(p.get("benchmark", "")).upper() == bm_norm
         )
+        and str(p.get("benchmark", "")).upper() not in ("B2", "B3", "B5")
         and _is_main_full_frac(p)
     ]
 

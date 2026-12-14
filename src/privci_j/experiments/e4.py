@@ -43,7 +43,11 @@ from privci_j.experiments.common import (
     write_structure_json,
 )
 from privci_j.ledger import PrivacyLedger, eps_delta_to_rho
-from privci_j.metrics.constraint import cmi_floor_simulated, evaluate_constraints
+from privci_j.metrics.constraint import (
+    cmi_floor_simulated,
+    cmi_floor_simulated_stats,
+    evaluate_constraints,
+)
 from privci_j.metrics.fidelity import (
     build_opt_repair_reference,
     tvd_k,
@@ -69,29 +73,37 @@ DEFAULT_E4_METHODS: tuple[str, ...] = (
 )
 
 
+def compute_e4_simulated_floor_stats(
+    fold_data: RealFoldData,
+    *,
+    n_floor_sims: int = 50,
+) -> dict[str, dict[str, float]]:
+    """Compute deterministic simulated CMI floor stats (mean, p05, p95) seeded by (dataset, fold, constraint)."""
+    if n_floor_sims <= 0:
+        return {}
+    n_train = len(fold_data.train.df)
+    floors: dict[str, dict[str, float]] = {}
+    for c in fold_data.spec.constraints:
+        fl_seed = deterministic_seed_token("e4_floor", fold_data.dataset, fold_data.fold, c.name)
+        floors[c.name] = cmi_floor_simulated_stats(
+            fold_data.train.df,
+            fold_data.domain,
+            c,
+            n_train,
+            n_sims=int(n_floor_sims),
+            seed=fl_seed,
+        )
+    return floors
+
+
 def compute_e4_simulated_floors(
     fold_data: RealFoldData,
     *,
     n_floor_sims: int = 50,
 ) -> dict[str, float]:
     """Compute deterministic simulated CMI floors seeded purely by (dataset, fold, constraint)."""
-    if n_floor_sims <= 0:
-        return {}
-    n_train = len(fold_data.train.df)
-    floors: dict[str, float] = {}
-    for c in fold_data.spec.constraints:
-        fl_seed = deterministic_seed_token("e4_floor", fold_data.dataset, fold_data.fold, c.name)
-        floors[c.name] = float(
-            cmi_floor_simulated(
-                fold_data.train.df,
-                fold_data.domain,
-                c,
-                n_train,
-                n_sims=int(n_floor_sims),
-                seed=fl_seed,
-            )
-        )
-    return floors
+    stats = compute_e4_simulated_floor_stats(fold_data, n_floor_sims=n_floor_sims)
+    return {k: float(v["mean"]) for k, v in stats.items()}
 
 
 def _evaluate_and_emit(
@@ -112,7 +124,7 @@ def _evaluate_and_emit(
     peak_mem_mb: float,
     unconstrained_structure: Mapping[str, Any] | None,
     opt_ref: ProbModel | pd.DataFrame,
-    floor_sim_map: Mapping[str, float],
+    floor_sim_map: Mapping[str, float | Mapping[str, float]],
     extra_rejections_vs_sep: int | None,
     extra_rejections_vs_dsep: int | None,
     config_hash: str,
@@ -196,7 +208,15 @@ def _evaluate_and_emit(
         _add("table_cmi", c.name, float(c_stats["table_cmi"]))
         _add("cmi_floor", c.name, float(c_stats["cmi_floor"]))
         if c.name in floor_sim_map:
-            _add("cmi_floor_sim", c.name, float(floor_sim_map[c.name]))
+            fl_entry = floor_sim_map[c.name]
+            if isinstance(fl_entry, Mapping):
+                _add("cmi_floor_sim", c.name, float(fl_entry["mean"]))
+                if "p05" in fl_entry:
+                    _add("cmi_floor_sim_p05", c.name, float(fl_entry["p05"]))
+                if "p95" in fl_entry:
+                    _add("cmi_floor_sim_p95", c.name, float(fl_entry["p95"]))
+            else:
+                _add("cmi_floor_sim", c.name, float(fl_entry))
         _add("ci_pvalue", c.name, float(c_stats["ci_pvalue"]))
 
     for k_str, v in tvd_vals.items():
@@ -219,6 +239,16 @@ def _evaluate_and_emit(
         _add("peak_mem_mb", "total", float(peak_mem_mb))
 
     primary_c_stats = ci_eval["per_constraint"][primary.name]
+    primary_floor_entry = floor_sim_map.get(primary.name)
+    primary_floor_mean = (
+        float(primary_floor_entry["mean"])
+        if isinstance(primary_floor_entry, Mapping)
+        else primary_floor_entry
+    )
+    payload_floor_map = {
+        k: (dict(v) if isinstance(v, Mapping) else float(v))
+        for k, v in floor_sim_map.items()
+    }
     payload: dict[str, Any] = {
         "run_id": run_id,
         "experiment": "e4",
@@ -254,7 +284,7 @@ def _evaluate_and_emit(
         "n_rejected_total": int(structure.get("n_rejected_total", 0)),
         "extra_rejections_vs_sep": extra_rejections_vs_sep,
         "extra_rejections_vs_dsep": extra_rejections_vs_dsep,
-        "cmi_floor_sim": dict(floor_sim_map),
+        "cmi_floor_sim": payload_floor_map,
         "ledger": ledger.to_dict(),
         "timings": {str(k): float(v) for k, v in timings.items()},
         "peak_mem_mb": float(peak_mem_mb),
@@ -264,7 +294,7 @@ def _evaluate_and_emit(
             ),
             "table_cmi": float(primary_c_stats["table_cmi"]),
             "cmi_floor": float(primary_c_stats["cmi_floor"]),
-            "cmi_floor_sim": floor_sim_map.get(primary.name),
+            "cmi_floor_sim": primary_floor_mean,
             "tvd_2": float(tvd_vals.get("2", tvd_vals["1"])),
             "tvd_to_opt_2": float(tvd_opt_2),
             "n_rejected_total": int(struct_summary["n_rejected_total"]),
@@ -283,7 +313,7 @@ def run_e4_cell(
     delta: float,
     seed: int,
     n_floor_sims: int = 50,
-    floor_sim_cache: Mapping[str, float] | None = None,
+    floor_sim_cache: Mapping[str, float | Mapping[str, float]] | None = None,
     aim_kwargs: Mapping[str, Any] | None = None,
     mst_kwargs: Mapping[str, Any] | None = None,
     privbayes_kwargs: Mapping[str, Any] | None = None,
@@ -354,7 +384,7 @@ def run_e4_cell(
     if floor_sim_cache is not None:
         floor_sim_map = dict(floor_sim_cache)
     else:
-        floor_sim_map = compute_e4_simulated_floors(fold_data, n_floor_sims=n_floor_sims)
+        floor_sim_map = compute_e4_simulated_floor_stats(fold_data, n_floor_sims=n_floor_sims)
 
     if opt_ref is None:
         opt_seed = deterministic_seed_token("e4_opt", fold_data.dataset, fold_data.fold)
@@ -596,14 +626,14 @@ def run_e4(
         return csv_path
 
     # Precompute deterministic simulated CMI floors and OptRepair reference once per needed (dataset, fold)
-    floor_cache: dict[tuple[str, int], dict[str, float]] = {}
+    floor_cache: dict[tuple[str, int], dict[str, dict[str, float]]] = {}
     fold_cache: dict[tuple[str, int], RealFoldData] = {}
     opt_cache: dict[tuple[str, int], pd.DataFrame] = {}
     needed_folds = sorted({(ds_name, fold) for ds_name, fold, _, _ in tasks})
     for ds_name, fold in needed_folds:
         fd = load_real_fold(cfg, ds_name, fold, n_frac=1.0, seed=0, repo_root=repo_root)
         fold_cache[(ds_name, fold)] = fd
-        floor_cache[(ds_name, fold)] = compute_e4_simulated_floors(
+        floor_cache[(ds_name, fold)] = compute_e4_simulated_floor_stats(
             fd, n_floor_sims=n_floor_sims
         )
         opt_seed = deterministic_seed_token("e4_opt", ds_name, fold)

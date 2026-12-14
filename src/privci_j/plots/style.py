@@ -13,25 +13,93 @@ from matplotlib.ticker import NullFormatter
 import numpy as np
 
 
-def apply_pub_rc() -> None:
+_PAPER_MODE: bool = False
+
+
+def set_paper_mode(enabled: bool) -> None:
+    """Enable or disable camera-ready paper mode (compact fonts, no redundant suptitles)."""
+    global _PAPER_MODE
+    _PAPER_MODE = bool(enabled)
+
+
+def is_paper_mode() -> bool:
+    """Return True when camera-ready paper mode is active."""
+    return bool(_PAPER_MODE)
+
+
+def apply_pub_rc(paper: bool | None = None) -> None:
     """Configure consistent publication-grade matplotlib defaults."""
-    plt.rcParams.update(
-        {
-            "font.family": "sans-serif",
-            "font.size": 9.5,
-            "axes.titlesize": 10.5,
-            "axes.titleweight": "normal",
-            "axes.labelsize": 9.5,
-            "xtick.labelsize": 8.5,
-            "ytick.labelsize": 8.5,
-            "legend.fontsize": 8.0,
-            "figure.titlesize": 11.5,
-            "figure.titleweight": "bold",
-            "axes.edgecolor": "#444444",
-            "axes.linewidth": 0.8,
-            "grid.color": "#cccccc",
-            "grid.linewidth": 0.6,
-        }
+    use_paper = _PAPER_MODE if paper is None else bool(paper)
+    if use_paper:
+        plt.rcParams.update(
+            {
+                "font.family": "sans-serif",
+                "font.size": 8.5,
+                "axes.titlesize": 9.5,
+                "axes.titleweight": "normal",
+                "axes.labelsize": 8.5,
+                "xtick.labelsize": 7.5,
+                "ytick.labelsize": 7.5,
+                "legend.fontsize": 7.5,
+                "figure.titlesize": 10.5,
+                "figure.titleweight": "bold",
+                "axes.edgecolor": "#444444",
+                "axes.linewidth": 0.8,
+                "grid.color": "#cccccc",
+                "grid.linewidth": 0.6,
+            }
+        )
+    else:
+        plt.rcParams.update(
+            {
+                "font.family": "sans-serif",
+                "font.size": 9.5,
+                "axes.titlesize": 10.5,
+                "axes.titleweight": "normal",
+                "axes.labelsize": 9.5,
+                "xtick.labelsize": 8.5,
+                "ytick.labelsize": 8.5,
+                "legend.fontsize": 8.0,
+                "figure.titlesize": 11.5,
+                "figure.titleweight": "bold",
+                "axes.edgecolor": "#444444",
+                "axes.linewidth": 0.8,
+                "grid.color": "#cccccc",
+                "grid.linewidth": 0.6,
+            }
+        )
+
+
+def maybe_suptitle(fig: plt.Figure, text: str, **kwargs: Any) -> Any | None:
+    """Emit a figure suptitle unless camera-ready paper mode is active."""
+    if _PAPER_MODE:
+        return None
+    return fig.suptitle(text, **kwargs)
+
+
+def add_sample_note(ax: plt.Axes, text: str, *, loc: str = "lower right") -> None:
+    """Add a subtle corner annotation showing sample counts (seeds, folds)."""
+    if not text:
+        return
+    if loc == "upper right":
+        xy, ha, va = (0.98, 0.96), "right", "top"
+    elif loc == "upper left":
+        xy, ha, va = (0.02, 0.96), "left", "top"
+    elif loc == "lower left":
+        xy, ha, va = (0.02, 0.04), "left", "bottom"
+    else:
+        xy, ha, va = (0.98, 0.04), "right", "bottom"
+    ax.text(
+        xy[0],
+        xy[1],
+        text,
+        transform=ax.transAxes,
+        ha=ha,
+        va=va,
+        fontsize=6.8,
+        color="#555555",
+        bbox={"facecolor": "white", "alpha": 0.7, "edgecolor": "none", "pad": 1.0},
+        zorder=5,
     )
 
 
@@ -231,6 +299,47 @@ def method_style(method: str) -> tuple[str, str, str]:
     return color, ls, marker
 
 
+ENFORCEMENT_STYLES: dict[str, tuple[str, str, str]] = {
+    "struct": ("#0072B2", "-", "o"),
+    "planned": ("#004D7A", "--", "*"),
+    "moral": ("#56B4E9", "-", "v"),
+    "repair": ("#D55E00", "--", "s"),
+    "repair_c3": ("#A63603", "-.", "P"),
+    "decouple": ("#882255", "-.", "^"),
+    "privcir": ("#CC79A7", ":", "D"),
+    "prefair": ("#E69F00", "-", "o"),
+    "unconstrained": ("#7F7F7F", ":", "x"),
+}
+
+
+def enforcement_role(method: str) -> str:
+    """Classify a method string into its CI-enforcement role."""
+    m = str(method).strip().lower()
+    if m == "privci_aim_planned":
+        return "planned"
+    if m == "privci_privbayes_moral":
+        return "moral"
+    if m == "prefair_g":
+        return "prefair"
+    if m == "privcir":
+        return "privcir"
+    if m.startswith("privci_"):
+        return "struct"
+    if m.endswith("+repair_c3"):
+        return "repair_c3"
+    if m.endswith("+repair"):
+        return "repair"
+    if m.endswith("+decouple"):
+        return "decouple"
+    return "unconstrained"
+
+
+def enforcement_style(method: str) -> tuple[str, str, str]:
+    """Return (color, linestyle, marker) keyed by CI-enforcement point (for faceted plots)."""
+    role = enforcement_role(method)
+    return ENFORCEMENT_STYLES[role]
+
+
 def text_color_for_bg(color: Any) -> str:
     """Return high-contrast text color (#ffffff or #111111) for a background color."""
     r, g, b = mcolors.to_rgb(color)
@@ -249,6 +358,40 @@ def mean_ci95(values: Sequence[float]) -> tuple[float, float]:
         return mean, 0.0
     se = float(np.std(arr, ddof=1)) / math.sqrt(float(arr.size))
     return mean, 1.96 * se
+
+
+def log_mean_ci95(
+    values: Sequence[float],
+    *,
+    floor: float = 1e-12,
+) -> tuple[float, float, float]:
+    """Compute geometric mean and asymmetric 95% CI (center, lo, hi) in log10 space."""
+    arr = np.asarray(values, dtype=np.float64)
+    arr = arr[np.isfinite(arr)]
+    if arr.size == 0:
+        return float(floor), float(floor), float(floor)
+    clipped = np.maximum(arr, float(floor))
+    logs = np.log10(clipped)
+    mu_log = float(np.mean(logs))
+    center = max(float(floor), 10.0 ** mu_log)
+    if logs.size <= 1:
+        return center, center, center
+    se_log = float(np.std(logs, ddof=1)) / math.sqrt(float(logs.size))
+    hw_log = 1.96 * se_log
+    lo = max(float(floor), 10.0 ** (mu_log - hw_log))
+    hi = max(center, 10.0 ** (mu_log + hw_log))
+    return center, lo, hi
+
+
+def paired_mean_ci95(a: Sequence[float], b: Sequence[float]) -> tuple[float, float]:
+    """Return (mean(a - b), 95% CI half-width) for paired arrays."""
+    arr_a = np.asarray(a, dtype=np.float64)
+    arr_b = np.asarray(b, dtype=np.float64)
+    n = min(arr_a.size, arr_b.size)
+    if n == 0:
+        return 0.0, 0.0
+    diff = arr_a[:n] - arr_b[:n]
+    return mean_ci95(diff)
 
 
 def apply_clean_log_eps_ticks(ax: plt.Axes, eps_vals: Sequence[float]) -> None:

@@ -36,6 +36,7 @@ from privci_j.ledger import PrivacyLedger
 from privci_j.methods.references import ChowLiu, ChowLiuCI
 from privci_j.metrics.theory import (
     BestSplit,
+    bestsplit_permutation_null,
     bestsplit_waterfall,
     structural_cost,
 )
@@ -122,7 +123,13 @@ def _run_e1_on_dataset(
         t1 = time.perf_counter()
         waterfall = bestsplit_waterfall(train, domain, bs)
         t_wf = time.perf_counter() - t1
-        total_t = t_bs + t_wf
+
+        t2 = time.perf_counter()
+        null_stats = bestsplit_permutation_null(
+            train, domain, bs, n_perms=30, seed=int(fold)
+        )
+        t_null = time.perf_counter() - t2
+        total_t = t_bs + t_wf + t_null
 
         bs_ledger = PrivacyLedger(0.0)
         bs_ledger.record_post_processing("best_split_non_private")
@@ -166,6 +173,71 @@ def _run_e1_on_dataset(
                     metric="price",
                     metric_key=constraint_set,
                     value=bs.price,
+                    run_id=bs_run_id,
+                ),
+                _make_e1_row(
+                    benchmark=benchmark,
+                    dataset=dataset_name,
+                    constraint_set=constraint_set,
+                    method="best_split",
+                    variant="exact",
+                    n_train=n_train,
+                    fold=fold,
+                    metric="bestsplit_null",
+                    metric_key=constraint_set,
+                    value=null_stats["bestsplit_null_mean"],
+                    run_id=bs_run_id,
+                ),
+                _make_e1_row(
+                    benchmark=benchmark,
+                    dataset=dataset_name,
+                    constraint_set=constraint_set,
+                    method="best_split",
+                    variant="exact",
+                    n_train=n_train,
+                    fold=fold,
+                    metric="repair_null",
+                    metric_key=constraint_set,
+                    value=null_stats["repair_null_mean"],
+                    run_id=bs_run_id,
+                ),
+                _make_e1_row(
+                    benchmark=benchmark,
+                    dataset=dataset_name,
+                    constraint_set=constraint_set,
+                    method="best_split",
+                    variant="exact",
+                    n_train=n_train,
+                    fold=fold,
+                    metric="bestsplit_debiased",
+                    metric_key=constraint_set,
+                    value=null_stats["bestsplit_debiased"],
+                    run_id=bs_run_id,
+                ),
+                _make_e1_row(
+                    benchmark=benchmark,
+                    dataset=dataset_name,
+                    constraint_set=constraint_set,
+                    method="best_split",
+                    variant="exact",
+                    n_train=n_train,
+                    fold=fold,
+                    metric="repair_debiased",
+                    metric_key=constraint_set,
+                    value=null_stats["repair_debiased"],
+                    run_id=bs_run_id,
+                ),
+                _make_e1_row(
+                    benchmark=benchmark,
+                    dataset=dataset_name,
+                    constraint_set=constraint_set,
+                    method="best_split",
+                    variant="exact",
+                    n_train=n_train,
+                    fold=fold,
+                    metric="price_debiased",
+                    metric_key=constraint_set,
+                    value=null_stats["price_debiased"],
                     run_id=bs_run_id,
                 ),
                 _make_e1_row(
@@ -247,12 +319,19 @@ def _run_e1_on_dataset(
             "timings": {
                 "best_split": float(t_bs),
                 "waterfall": float(t_wf),
+                "perm_null": float(t_null),
                 "total": float(total_t),
             },
             "metrics_summary": {
                 "repair_cost": float(bs.repair_cost),
                 "bestsplit_cost": float(bs.bestsplit_cost),
                 "price": float(bs.price),
+                "bestsplit_null_mean": float(null_stats["bestsplit_null_mean"]),
+                "bestsplit_null_p95": float(null_stats["bestsplit_null_p95"]),
+                "repair_null_mean": float(null_stats["repair_null_mean"]),
+                "bestsplit_debiased": float(null_stats["bestsplit_debiased"]),
+                "repair_debiased": float(null_stats["repair_debiased"]),
+                "price_debiased": float(null_stats["price_debiased"]),
                 "per_attr_delta": {k: float(v) for k, v in bs.per_attr_delta.items()},
                 "waterfall_delta": {k: float(v) for k, v in waterfall.items()},
                 "waterfall_order": list(waterfall.keys()),

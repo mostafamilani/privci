@@ -56,7 +56,7 @@ def cmi_floor_asymptotic(
     return float(cmi_sampling_floor(domain, constraint, n, base=base))
 
 
-def cmi_floor_simulated(
+def cmi_floor_simulated_stats(
     reference: pd.DataFrame | Dataset | ProbModel,
     domain: Domain | Mapping[str, int],
     constraint: CISpec,
@@ -66,8 +66,8 @@ def cmi_floor_simulated(
     seed: int = 0,
     base: float = math.e,
     max_exact_cells: int = 1_000_000,
-) -> float:
-    """Estimate finite-sample CMI floor by Monte Carlo sampling from Q*(reference)."""
+) -> dict[str, float]:
+    """Estimate finite-sample CMI floor (mean, p05, p95) by Monte Carlo sampling from Q*(reference)."""
     if n <= 0:
         raise ValueError(f"n must be > 0, got {n!r}.")
     if n_sims < 1:
@@ -99,7 +99,38 @@ def cmi_floor_simulated(
             rep_df, _ = optimal_repair_table(ref_df, constraint, n=int(n), rng=rng)
             vals.append(table_cmi(rep_df, constraint, domain=dom, base=base))
 
-    return float(np.mean(vals))
+    arr = np.asarray(vals, dtype=np.float64)
+    return {
+        "mean": float(np.mean(arr)),
+        "p05": float(np.percentile(arr, 5)),
+        "p95": float(np.percentile(arr, 95)),
+    }
+
+
+def cmi_floor_simulated(
+    reference: pd.DataFrame | Dataset | ProbModel,
+    domain: Domain | Mapping[str, int],
+    constraint: CISpec,
+    n: int,
+    *,
+    n_sims: int = 100,
+    seed: int = 0,
+    base: float = math.e,
+    max_exact_cells: int = 1_000_000,
+) -> float:
+    """Estimate finite-sample CMI floor by Monte Carlo sampling from Q*(reference)."""
+    return float(
+        cmi_floor_simulated_stats(
+            reference,
+            domain,
+            constraint,
+            n,
+            n_sims=n_sims,
+            seed=seed,
+            base=base,
+            max_exact_cells=max_exact_cells,
+        )["mean"]
+    )
 
 
 def _encode_tuple_series(df: pd.DataFrame, cols: Sequence[str]) -> np.ndarray:

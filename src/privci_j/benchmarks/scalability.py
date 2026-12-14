@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import itertools
 import math
 import time
 from typing import Any, Literal, Mapping, Sequence
 
 from mbi import Dataset, Domain
+import networkx as nx
 import numpy as np
 
 from privci_j.admission import DSepIndex, MultiSepIndex
@@ -223,6 +225,35 @@ def default_b5_scenarios(preset: Literal["fast", "base"] = "fast") -> list[B5Spe
     return out
 
 
+def _legacy_path_admits(
+    graph: nx.Graph,
+    scope: Sequence[str],
+    constraints: Sequence[CISpec],
+) -> bool:
+    """Reproduce legacy path-enumeration `violates_fairness` check (for d <= 20 microbench)."""
+    added: list[tuple[str, str]] = []
+    for u, v in itertools.combinations(scope, 2):
+        if u != v and not graph.has_edge(u, v):
+            graph.add_edge(u, v)
+            added.append((u, v))
+    try:
+        for c in constraints:
+            z_set = set(c.Z)
+            for x in c.X:
+                if x not in graph:
+                    continue
+                for y in c.Y:
+                    if y not in graph or not nx.has_path(graph, x, y):
+                        continue
+                    for path in nx.all_simple_paths(graph, source=x, target=y):
+                        if not any(node in z_set for node in path[1:-1]):
+                            return False
+        return True
+    finally:
+        if added:
+            graph.remove_edges_from(added)
+
+
 def benchmark_admission_overhead(
     d_list: Sequence[int] = (10, 20, 50, 100),
     n_constraints_list: Sequence[int] = (1, 2, 3, 5),
@@ -231,8 +262,10 @@ def benchmark_admission_overhead(
     seed: int = 0,
     repeats: int = 5,
     warmup: int = 20,
+    legacy_max_d: int = 20,
+    legacy_max_queries: int = 40,
 ) -> list[dict[str, Any]]:
-    """Micro-benchmark MultiSepIndex.admits vs DSepIndex.admits across d and |C|."""
+    """Micro-benchmark MultiSepIndex.admits, DSepIndex.admits, and legacy path enumeration."""
     if n_queries < 1:
         raise ValueError(f"n_queries must be >= 1, got {n_queries!r}.")
     if repeats < 1:
@@ -266,12 +299,15 @@ def benchmark_admission_overhead(
             constraints = build_b5_constraints(attrs, nc_int)
 
             multi_sep = MultiSepIndex(attrs, constraints)
+            legacy_graph = nx.Graph()
+            legacy_graph.add_nodes_from(attrs)
             committed_sep = 0
             for i in range(len(attrs)):
                 for j in range(i + 1, len(attrs)):
                     edge = (attrs[i], attrs[j])
                     if multi_sep.admits(edge):
                         multi_sep.commit(edge)
+                        legacy_graph.add_edge(*edge)
                         committed_sep += 1
                         if committed_sep >= n_skeleton:
                             break
@@ -311,6 +347,25 @@ def benchmark_admission_overhead(
 
             sep_us = (sep_total_s / float(n_queries)) * 1e6
             dsep_us = (dsep_total_s / float(n_queries)) * 1e6
+
+            legacy_total_s = math.nan
+            legacy_us = math.nan
+            legacy_ratio = math.nan
+            if d_int <= int(legacy_max_d):
+                leg_queries = scope_queries[: min(len(scope_queries), int(legacy_max_queries))]
+                if leg_queries:
+                    for w_idx in range(min(5, len(leg_queries))):
+                        _legacy_path_admits(legacy_graph, leg_queries[w_idx], constraints)
+                    leg_runs: list[float] = []
+                    for _ in range(min(int(repeats), 3)):
+                        t_l0 = time.perf_counter()
+                        for sc in leg_queries:
+                            _legacy_path_admits(legacy_graph, sc, constraints)
+                        leg_runs.append(time.perf_counter() - t_l0)
+                    legacy_total_s = float(np.median(leg_runs))
+                    legacy_us = (legacy_total_s / float(len(leg_queries))) * 1e6
+                    legacy_ratio = float(legacy_us / max(sep_us, 1e-12))
+
             results.append(
                 {
                     "d": d_int,
@@ -321,6 +376,9 @@ def benchmark_admission_overhead(
                     "dsep_total_s": float(dsep_total_s),
                     "dsep_us_per_call": float(dsep_us),
                     "dsep_over_sep_ratio": float(dsep_us / max(sep_us, 1e-12)),
+                    "legacy_path_total_s": float(legacy_total_s),
+                    "legacy_path_us_per_call": float(legacy_us),
+                    "legacy_over_sep_ratio": float(legacy_ratio),
                 }
             )
 

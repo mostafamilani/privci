@@ -19,7 +19,7 @@ import networkx as nx
 import numpy as np
 
 from privci_j.plots.plot_crossover import _METHOD_LABELS
-from privci_j.plots.style import apply_pub_rc, pretty_dataset_label, save_fig as _save_fig
+from privci_j.plots.style import apply_pub_rc, maybe_suptitle, pretty_dataset_label, save_fig as _save_fig
 
 apply_pub_rc()
 
@@ -150,6 +150,50 @@ def compute_dataset_layout(
     return {k: (float(v[0]), float(v[1])) for k, v in coords.items()}
 
 
+def compute_separation_layout(
+    attrs: Sequence[str],
+    x_set: set[str],
+    y_set: set[str],
+    z_set: set[str],
+    side_map: Mapping[str, str] | None = None,
+) -> dict[str, tuple[float, float]]:
+    """Deterministic 5-column separation layout: X (-2.8) | L (-1.4) | Z (0) | R (+1.4) | Y (+2.8)."""
+    s_map = side_map or {}
+    cols: dict[float, list[str]] = {-2.8: [], -1.4: [], 0.0: [], 1.4: [], 2.8: []}
+    iso_nodes: list[str] = []
+    for a in attrs:
+        if a in x_set:
+            cols[-2.8].append(a)
+        elif a in y_set:
+            cols[2.8].append(a)
+        elif a in z_set:
+            cols[0.0].append(a)
+        else:
+            s_val = str(s_map.get(a, "")).strip()
+            if s_val == "L":
+                cols[-1.4].append(a)
+            elif s_val == "R":
+                cols[1.4].append(a)
+            else:
+                iso_nodes.append(a)
+
+    # Distribute unassigned/isolated free attributes cleanly in center band without colliding with Z
+    cols[0.0].extend(iso_nodes)
+
+    pos: dict[str, tuple[float, float]] = {}
+    for x_coord, node_list in cols.items():
+        if not node_list:
+            continue
+        k = len(node_list)
+        if abs(x_coord) in (1.4,):
+            y_vals = np.linspace(0.9, -0.9, k) if k > 1 else [0.22]
+        else:
+            y_vals = np.linspace(1.25, -1.25, k) if k > 1 else [0.0]
+        for node, y_v in zip(node_list, y_vals):
+            pos[node] = (float(x_coord), float(y_v))
+    return pos
+
+
 def _role_sets(payload: Mapping[str, Any]) -> tuple[set[str], set[str], set[str]]:
     x_set, y_set, z_set = set(), set(), set()
     for c in payload.get("constraints") or ():
@@ -209,6 +253,11 @@ def _draw_panel(
     g.add_nodes_from(attrs)
     g.add_edges_from(edges)
 
+    # Subtle L | Z | R separation band shading
+    ax.axvspan(-0.70, 0.70, facecolor="#edf7ed", alpha=0.45, zorder=0)
+    ax.axvline(-0.70, color="#aaaaaa", linestyle=":", linewidth=0.9, alpha=0.7, zorder=0)
+    ax.axvline(0.70, color="#aaaaaa", linestyle=":", linewidth=0.9, alpha=0.7, zorder=0)
+
     # Light background shading halo indicating each free attribute's side (L / R / isolated)
     halo_colors = []
     halo_nodes = []
@@ -239,7 +288,7 @@ def _draw_panel(
         if h_col is not None:
             h_col.set_zorder(1)
 
-    # Draw removed unconstrained edges dashed & light (slightly curved to avoid node occlusion)
+    # Draw removed unconstrained edges red dashed (slightly curved to avoid node occlusion)
     if unc_edges and method not in ("mst", "aim", "chow_liu"):
         removed = sorted(unc_edges - edges)
         if removed:
@@ -248,13 +297,13 @@ def _draw_panel(
                 pos,
                 ax=ax,
                 edgelist=removed,
-                edge_color="#bbbbbb",
+                edge_color="#d62728",
                 style="dashed",
-                width=1.1,
-                alpha=0.72,
+                width=1.25,
+                alpha=0.78,
                 arrows=True,
                 arrowstyle="-",
-                connectionstyle="arc3,rad=0.10",
+                connectionstyle="arc3,rad=0.14",
                 node_size=460,
             )
 
@@ -263,7 +312,7 @@ def _draw_panel(
     if active:
         if edge_mi:
             max_mi = max(1e-9, max(edge_mi.get(e, 0.0) for e in active))
-            widths = [0.9 + 2.8 * (edge_mi.get(e, 0.0) / max_mi) for e in active]
+            widths = [0.8 + 3.4 * (edge_mi.get(e, 0.0) / max_mi) for e in active]
         else:
             widths = [1.8 for _ in active]
         nx.draw_networkx_edges(
@@ -399,12 +448,25 @@ def plot_structure_panels(
         or next(iter(by_method.values()))
     )
     all_nodes = _collect_all_nodes(list(by_method.values()))
-    pos = compute_dataset_layout(ref_layout_payload, extra_nodes=all_nodes, seed=42)
     ref_constraints = next(
         (p for p in by_method.values() if p.get("constraints")),
         ref_layout_payload,
     )
     x_set, y_set, z_set = _role_sets(ref_constraints)
+    ref_side_payload = (
+        by_method.get("chow_liu_ci")
+        or by_method.get("privci_mst")
+        or by_method.get("privci_aim")
+        or by_method.get("prefair_g")
+        or ref_layout_payload
+    )
+    pos = compute_separation_layout(
+        all_nodes,
+        x_set,
+        y_set,
+        z_set,
+        side_map=ref_side_payload.get("side") or {},
+    )
 
     rows_spec: list[tuple[list[str], set[tuple[str, str]] | None]] = []
     if tree_order:
@@ -456,14 +518,16 @@ def plot_structure_panels(
             Patch(facecolor="#e5e5e5", edgecolor="#aaaaaa", label="Isolated halo")
         )
     legend_handles.append(
-        Line2D([0], [0], color="#bbbbbb", linestyle="--", linewidth=1.3, label="Removed edge")
+        Line2D([0], [0], color="#d62728", linestyle="--", linewidth=1.3, label="Removed edge")
     )
     eps_lbl = f"{chosen_eps:g}" if chosen_eps is not None else "n/a"
-    sup = fig.suptitle(
+    sup = maybe_suptitle(
+        fig,
         f"Structure Graphs: {pretty_dataset_label(dataset)} (fold={chosen_fold}, $\\varepsilon$={eps_lbl}, seed={seed})",
         fontsize=11.5,
         y=0.99,
     )
+    extra_st: list[Any] = [sup] if sup is not None else []
     leg = fig.legend(
         handles=legend_handles,
         loc="lower center",
@@ -472,8 +536,9 @@ def plot_structure_panels(
         fontsize=8.0,
         frameon=True,
     )
-    fig.tight_layout(rect=(0.0, 0.08, 1.0, 0.94))
-    return list(_save_fig(fig, out_dir, f"structures_{ds_key}_s{int(seed)}", extra_artists=[sup, leg]))
+    extra_st.append(leg)
+    fig.tight_layout(rect=(0.0, 0.08, 1.0, 0.94 if sup is not None else 0.99))
+    return list(_save_fig(fig, out_dir, f"structures_{ds_key}_s{int(seed)}", extra_artists=extra_st))
 
 
 def generate_structure_plots(

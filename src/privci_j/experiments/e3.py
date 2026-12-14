@@ -49,7 +49,7 @@ from privci_j.experiments.common import (
 from privci_j.ledger import PrivacyLedger, eps_delta_to_rho
 from privci_j.methods.aim import default_workload
 from privci_j.methods.base import FitResult
-from privci_j.metrics.constraint import evaluate_constraints
+from privci_j.metrics.constraint import cmi_floor_simulated_stats, evaluate_constraints
 from privci_j.metrics.downstream import evaluate_downstream
 from privci_j.metrics.fidelity import (
     build_opt_repair_reference,
@@ -83,6 +83,31 @@ DEFAULT_E3_METHODS: tuple[str, ...] = (
 )
 
 
+def compute_e3_simulated_floor_stats(
+    fold_data: RealFoldData,
+    *,
+    n_floor_sims: int = 50,
+) -> dict[str, dict[str, float]]:
+    """Compute deterministic simulated CMI floor stats (mean, p05, p95) for E3."""
+    if n_floor_sims <= 0:
+        return {}
+    n_train = len(fold_data.train.df)
+    floors: dict[str, dict[str, float]] = {}
+    for c in fold_data.spec.constraints:
+        fl_seed = deterministic_seed_token(
+            "e3_floor", fold_data.dataset, fold_data.fold, n_train, c.name
+        )
+        floors[c.name] = cmi_floor_simulated_stats(
+            fold_data.train.df,
+            fold_data.domain,
+            c,
+            n_train,
+            n_sims=int(n_floor_sims),
+            seed=fl_seed,
+        )
+    return floors
+
+
 def _evaluate_and_emit(
     *,
     fold_data: RealFoldData,
@@ -102,6 +127,7 @@ def _evaluate_and_emit(
     peak_mem_mb: float,
     unconstrained_structure: Mapping[str, Any] | None,
     opt_ref: ProbModel | pd.DataFrame,
+    floor_sim_map: Mapping[str, float | Mapping[str, float]] | None = None,
     workload: Sequence[Any],
     classifiers: Sequence[str],
     repair_fallback_rates: Mapping[str, float] | None,
@@ -220,12 +246,23 @@ def _evaluate_and_emit(
     if kl_train_val is not None:
         _add("kl_exact", "train", kl_train_val)
 
+    floor_map = dict(floor_sim_map or {})
     for c in constraints:
         c_stats = ci_eval["per_constraint"][c.name]
         if not is_repair_table and "model_cmi" in c_stats:
             _add("model_cmi", c.name, float(c_stats["model_cmi"]))
         _add("table_cmi", c.name, float(c_stats["table_cmi"]))
         _add("cmi_floor", c.name, float(c_stats["cmi_floor"]))
+        if c.name in floor_map:
+            fl_entry = floor_map[c.name]
+            if isinstance(fl_entry, Mapping):
+                _add("cmi_floor_sim", c.name, float(fl_entry["mean"]))
+                if "p05" in fl_entry:
+                    _add("cmi_floor_sim_p05", c.name, float(fl_entry["p05"]))
+                if "p95" in fl_entry:
+                    _add("cmi_floor_sim_p95", c.name, float(fl_entry["p95"]))
+            else:
+                _add("cmi_floor_sim", c.name, float(fl_entry))
         _add("ci_pvalue", c.name, float(c_stats["ci_pvalue"]))
 
     for clf_name, dres in downstream_res.items():
@@ -255,6 +292,16 @@ def _evaluate_and_emit(
         _add("peak_mem_mb", "total", float(peak_mem_mb))
 
     primary_c_stats = ci_eval["per_constraint"][primary.name]
+    primary_floor_entry = floor_map.get(primary.name)
+    primary_floor_mean = (
+        float(primary_floor_entry["mean"])
+        if isinstance(primary_floor_entry, Mapping)
+        else primary_floor_entry
+    )
+    payload_floor_map = {
+        k: (dict(v) if isinstance(v, Mapping) else float(v))
+        for k, v in floor_map.items()
+    }
     payload: dict[str, Any] = {
         "run_id": run_id,
         "experiment": "e3",
@@ -288,6 +335,7 @@ def _evaluate_and_emit(
         "side_assignments": structure.get("side_assignments", {}),
         "n_rejected_per_round": structure.get("n_rejected_per_round", []),
         "n_rejected_total": int(structure.get("n_rejected_total", 0)),
+        "cmi_floor_sim": payload_floor_map,
         "repair_logs": repair_logs,
         "ledger": ledger.to_dict(),
         "timings": {str(k): float(v) for k, v in timings.items()},
@@ -298,6 +346,7 @@ def _evaluate_and_emit(
             "tvd_to_opt_workload": float(tvd_opt_vals["workload"]),
             "kl_exact_train": kl_train_val,
             "table_cmi": float(primary_c_stats["table_cmi"]),
+            "cmi_floor_sim": primary_floor_mean,
             "model_cmi": (
                 float(primary_c_stats["model_cmi"])
                 if "model_cmi" in primary_c_stats and not is_repair_table
@@ -332,6 +381,8 @@ def run_e3_cell(
     max_exact_cells: int = 1_000_000,
     track_memory: bool = True,
     opt_ref: ProbModel | pd.DataFrame | None = None,
+    n_floor_sims: int = 50,
+    floor_sim_cache: Mapping[str, float | Mapping[str, float]] | None = None,
 ) -> tuple[list[dict[str, Any]], list[tuple[Path, dict[str, Any]]]]:
     """Run all requested E3 methods for one (dataset, fold, n_frac, eps, seed) cell."""
     dom = fold_data.domain
@@ -381,6 +432,15 @@ def run_e3_cell(
     aim_degree = int(ak.get("degree", 3))
     aim_max_cells = int(ak.get("max_cells", 10_000))
     workload = default_workload(dom, degree=aim_degree, max_cells=aim_max_cells)
+
+    if floor_sim_cache is not None:
+        floor_sim_map = dict(floor_sim_cache)
+    elif int(n_floor_sims) > 0:
+        floor_sim_map = compute_e3_simulated_floor_stats(
+            fold_data, n_floor_sims=int(n_floor_sims)
+        )
+    else:
+        floor_sim_map = {}
 
     if opt_ref is None:
         opt_seed = deterministic_seed_token("e3_opt", fold_data.dataset, fold_data.fold, nf_tok)
@@ -460,6 +520,7 @@ def run_e3_cell(
                 peak_mem_mb=peak_mb,
                 unconstrained_structure=base_res.structure,
                 opt_ref=opt_ref,
+                floor_sim_map=floor_sim_map,
                 workload=workload,
                 classifiers=classifiers,
                 repair_fallback_rates=None,
@@ -528,6 +589,7 @@ def run_e3_cell(
                 peak_mem_mb=peak_mb,
                 unconstrained_structure=base_res.structure,
                 opt_ref=opt_ref,
+                floor_sim_map=floor_sim_map,
                 workload=workload,
                 classifiers=classifiers,
                 repair_fallback_rates=fb_rates,
@@ -597,6 +659,7 @@ def run_e3_cell(
                 peak_mem_mb=peak_mb,
                 unconstrained_structure=base_res.structure,
                 opt_ref=opt_ref,
+                floor_sim_map=floor_sim_map,
                 workload=workload,
                 classifiers=classifiers,
                 repair_fallback_rates=None,
@@ -648,6 +711,7 @@ def run_e3_cell(
             peak_mem_mb=peak_mb,
             unconstrained_structure=unc_structures.get(unc_key),
             opt_ref=opt_ref,
+            floor_sim_map=floor_sim_map,
             workload=workload,
             classifiers=classifiers,
             repair_fallback_rates=None,
@@ -700,6 +764,8 @@ def _run_cell_worker(task: dict[str, Any]) -> tuple[list[dict[str, Any]], list[t
         max_exact_cells=int(task["max_exact_cells"]),
         track_memory=bool(task["track_memory"]),
         opt_ref=task.get("opt_ref"),
+        n_floor_sims=int(task.get("n_floor_sims", 50)),
+        floor_sim_cache=task.get("floor_sim_cache"),
     )
     maybe_clear_jax_caches()
     return rows, [(str(p), pay) for p, pay in payloads]
@@ -768,6 +834,7 @@ def run_e3(
     privbayes_kwargs = dict(e3_cfg.get("privbayes") or {})
     privcir_kwargs = dict(e3_cfg.get("privcir") or {})
     max_exact_cells = int(e3_cfg.get("max_exact_cells", 1_000_000))
+    n_floor_sims = int(e3_cfg.get("n_floor_sims", 50))
     use_track_memory = (
         bool(track_memory)
         if track_memory is not None
@@ -842,6 +909,22 @@ def run_e3(
             max_exact_cells=0,
         )
 
+    # Precompute simulated CMI floors ONCE per needed (dataset, fold, n_frac)
+    floor_sim_by_key: dict[tuple[str, int, float], dict[str, dict[str, float]]] = {}
+    if n_floor_sims > 0:
+        for ds_name, fold, nf in sorted({(d, f, n_f) for d, f, n_f, _, _ in tasks}):
+            fl_fd = load_real_fold(
+                cfg,
+                ds_name,
+                fold,
+                n_frac=nf,
+                seed=0,
+                repo_root=repo_root,
+            )
+            floor_sim_by_key[(ds_name, fold, nf)] = compute_e3_simulated_floor_stats(
+                fl_fd, n_floor_sims=n_floor_sims
+            )
+
     configure_single_thread_env()
     if workers == 1:
         for ds_name, fold, nf, eps_val, seed_val in tasks:
@@ -873,6 +956,8 @@ def run_e3(
                 max_exact_cells=max_exact_cells,
                 track_memory=use_track_memory,
                 opt_ref=opt_ref_by_fold[(ds_name, fold)],
+                n_floor_sims=n_floor_sims,
+                floor_sim_cache=floor_sim_by_key.get((ds_name, fold, nf), {}),
             )
             for jpath, payload in payloads:
                 write_structure_json(jpath, payload)
@@ -907,6 +992,8 @@ def run_e3(
                 "max_exact_cells": max_exact_cells,
                 "track_memory": use_track_memory,
                 "opt_ref": opt_ref_by_fold[(ds_name, fold)],
+                "n_floor_sims": n_floor_sims,
+                "floor_sim_cache": floor_sim_by_key.get((ds_name, fold, nf), {}),
             }
             for ds_name, fold, nf, eps_val, seed_val in tasks
         ]

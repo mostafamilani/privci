@@ -267,6 +267,11 @@ def test_e8_zero_recompute_resilience_and_end_to_end_plots(tmp_path: Path) -> No
     assert len(all_res["structures"]) >= 2
     assert len(all_res["consensus"]) >= 2
 
+    # Paper mode renders cleanly and resets global paper state
+    paper_res = generate_all_plots(out_dir, config_path=cfg_path, paper=True)
+    assert len(paper_res["structures"]) >= 2
+    assert len(paper_res["consensus"]) >= 4  # consensus + consensus_diff
+
 
 def test_run_cli_all_and_with_plots_help() -> None:
     privci_root = resolve_privci_root()

@@ -77,6 +77,9 @@ MICROBENCH_COLUMNS: tuple[str, ...] = (
     "dsep_total_s",
     "dsep_us_per_call",
     "dsep_over_sep_ratio",
+    "legacy_path_total_s",
+    "legacy_path_us_per_call",
+    "legacy_over_sep_ratio",
 )
 
 

@@ -10,6 +10,7 @@ import argparse
 from pathlib import Path
 from typing import Any, Sequence
 
+from matplotlib.lines import Line2D
 import matplotlib.pyplot as plt
 from matplotlib.patches import Patch
 import numpy as np
@@ -19,6 +20,7 @@ from privci_j.plots.plot_crossover import _METHOD_LABELS, _mean_ci95, _method_st
 from privci_j.plots.style import (
     apply_clean_log_eps_ticks,
     apply_pub_rc,
+    maybe_suptitle,
     pretty_dataset_label,
     save_fig as _save_fig,
 )
@@ -129,8 +131,8 @@ def plot_e8_mi_ratio_hist(
         for ax in flat_axes[len(ds_list):]:
             ax.axis("off")
 
-        sup = fig.suptitle(f"Private Tree Selection Quality vs. ChowLiu-CI ({bm})", fontsize=11, y=0.99)
-        extra: list[Any] = [sup]
+        sup = maybe_suptitle(fig, f"Private Tree Selection Quality vs. ChowLiu-CI ({bm})", fontsize=11, y=0.99)
+        extra: list[Any] = [sup] if sup is not None else []
         if legend_handles:
             leg = fig.legend(
                 list(legend_handles.values()),
@@ -142,7 +144,7 @@ def plot_e8_mi_ratio_hist(
                 frameon=True,
             )
             extra.append(leg)
-        fig.tight_layout(rect=(0.0, 0.08, 1.0, 0.94))
+        fig.tight_layout(rect=(0.0, 0.08, 1.0, 0.94 if sup is not None else 0.99))
         outputs.extend(_save_fig(fig, out_dir, f"e8_mi_ratio_hist_{bm.lower()}", extra_artists=extra))
 
     return outputs
@@ -219,36 +221,64 @@ def plot_e8_proxy_sides(
             ax.barh(y_pos, iso_arr, left=l_arr + r_arr, color="#bab0ac", alpha=0.85, edgecolor="#222222", linewidth=0.5, label="Isolated")
 
             ylabels = []
-            for attr in attrs:
-                tags = []
-                if attr in bs_map:
-                    tags.append(f"BS:{bs_map[attr]}")
-                if attr in cl_map:
-                    tags.append(f"CL:{cl_map[attr]}")
-                suffix = f"\n({', '.join(tags)})" if tags else ""
-                ylabels.append(f"{attr}{suffix}")
+            for y_i, attr in enumerate(attrs):
+                if ds.lower().startswith("b4_"):
+                    if attr.startswith("W"):
+                        role_lbl = f"{attr} (proxy)"
+                    elif attr.startswith("UX"):
+                        role_lbl = f"{attr} (X-only)"
+                    elif attr.startswith("UY"):
+                        role_lbl = f"{attr} (Y-only)"
+                    elif attr.startswith("N"):
+                        role_lbl = f"{attr} (noise)"
+                    else:
+                        role_lbl = attr
+                else:
+                    role_lbl = attr
+                ylabels.append(role_lbl)
+
+                # Overlay non-private reference side markers cleanly on bar row
+                bs_s = bs_map.get(attr)
+                if bs_s in ("L", "R"):
+                    bs_x = 12.0 if bs_s == "L" else 88.0
+                    ax.scatter([bs_x], [y_i - 0.14], marker="D", s=34, color="#111111", edgecolor="white", linewidth=0.7, zorder=5)
+                cl_s = cl_map.get(attr)
+                if cl_s in ("L", "R"):
+                    cl_x = 12.0 if cl_s == "L" else 88.0
+                    ax.scatter([cl_x], [y_i + 0.14], marker="*", s=64, color="#f1c40f", edgecolor="#111111", linewidth=0.6, zorder=5)
 
             ax.set_yticks(y_pos)
             ax.set_yticklabels(ylabels, fontsize=8)
             ax.invert_yaxis()
             ax.set_xlim(0.0, 100.0)
             ax.set_xlabel("Frequency (%)", fontsize=8.5)
-            ax.set_title(_LABELS.get(method, method), fontsize=9.5)
+            title_m = _LABELS.get(method, method)
+            if method == "privci_aim_planned" and ds.lower().startswith("b4_"):
+                title_m += "\n(uniform workload min-cut)"
+            ax.set_title(title_m, fontsize=9.2)
             ax.grid(True, axis="x", linestyle="--", alpha=0.35)
 
         handles, lbls = flat_axes[0].get_legend_handles_labels()
-        sup = fig.suptitle(f"Where Proxies Go: {pretty_dataset_label(ds)}", fontsize=11, y=0.99)
+        if bs_map:
+            handles.append(Line2D([0], [0], color="none", marker="D", markerfacecolor="#111111", markeredgecolor="white", markersize=6.0, label="BestSplit side"))
+            lbls.append("BestSplit side")
+        if cl_map:
+            handles.append(Line2D([0], [0], color="none", marker="*", markerfacecolor="#f1c40f", markeredgecolor="#111111", markersize=8.5, label="ChowLiu-CI side"))
+            lbls.append("ChowLiu-CI side")
+        sup = maybe_suptitle(fig, f"Where Proxies Go: {pretty_dataset_label(ds)}", fontsize=11, y=0.99)
+        extra_s: list[Any] = [sup] if sup is not None else []
         leg = fig.legend(
             handles,
             lbls,
             loc="lower center",
             bbox_to_anchor=(0.5, 0.0),
-            ncol=3,
-            fontsize=8.5,
+            ncol=min(5, len(handles)),
+            fontsize=8.0,
             frameon=True,
         )
-        fig.tight_layout(rect=(0.0, 0.10, 1.0, 0.92))
-        outputs.extend(_save_fig(fig, out_dir, f"e8_proxy_sides_{ds}", extra_artists=[sup, leg]))
+        extra_s.append(leg)
+        fig.tight_layout(rect=(0.0, 0.10, 1.0, 0.92 if sup is not None else 0.98))
+        outputs.extend(_save_fig(fig, out_dir, f"e8_proxy_sides_{ds}", extra_artists=extra_s))
 
     return outputs
 
@@ -280,7 +310,7 @@ def plot_e8_planned_vs_incremental(
     frames = [planned_df]
     for ref_df in (e3_df, e2_df):
         if ref_df is not None and not ref_df.empty:
-            sub = ref_df[ref_df["method"].astype(str) == "privci_aim"].copy()
+            sub = ref_df[ref_df["method"].astype(str).isin(["privci_aim", "aim"])].copy()
             if "n_frac" in sub.columns:
                 sub = sub[np.isclose(pd.to_numeric(sub["n_frac"], errors="coerce"), 1.0, atol=1e-9)]
             if not sub.empty and valid_keys and {"dataset", "fold", "n_train"}.issubset(sub.columns):
@@ -329,7 +359,7 @@ def plot_e8_planned_vs_incremental(
 
         for ax, (m_name, m_key, ylabel) in zip(flat_axes, present):
             m_sub = ds_df[(ds_df["metric"] == m_name) & (ds_df["metric_key"] == m_key)]
-            for method in ("privci_aim", "privci_aim_planned"):
+            for method in ("privci_aim", "privci_aim_planned", "aim"):
                 mdf = m_sub[m_sub["method"].astype(str) == method]
                 if mdf.empty:
                     continue
@@ -340,9 +370,12 @@ def plot_e8_planned_vs_incremental(
                     mu, ci = _mean_ci95(vals)
                     means.append(mu)
                     cis.append(ci)
-                ls = "-" if method == "privci_aim" else "--"
-                marker = "o" if method == "privci_aim" else "*"
-                color = "#4c78a8" if method == "privci_aim" else "#1f4e79"
+                if method == "privci_aim":
+                    ls, marker, color, lw = "-", "o", "#4c78a8", 1.8
+                elif method == "privci_aim_planned":
+                    ls, marker, color, lw = "--", "*", "#1f4e79", 1.8
+                else:
+                    ls, marker, color, lw = ":", "x", "#7f7f7f", 1.3
                 lbl = _LABELS.get(method, method)
                 means_arr = np.asarray(means, dtype=np.float64)
                 cis_arr = np.asarray(cis, dtype=np.float64)
@@ -355,7 +388,7 @@ def plot_e8_planned_vs_incremental(
                     linestyle=ls,
                     marker=marker,
                     markersize=6.0,
-                    linewidth=1.6,
+                    linewidth=lw,
                     capsize=3.0,
                     label=lbl,
                 )
@@ -373,25 +406,26 @@ def plot_e8_planned_vs_incremental(
             ax.set_ylabel(ylabel, fontsize=8.5)
             ax.grid(True, linestyle="--", alpha=0.35)
 
-        sup = fig.suptitle(
+        sup = maybe_suptitle(
+            fig,
             f"Incremental vs. Planned Side Assignment: {pretty_dataset_label(ds)}",
             fontsize=11,
             y=0.99,
         )
-        extra: list[Any] = [sup]
+        extra_pi: list[Any] = [sup] if sup is not None else []
         if legend_handles:
             leg = fig.legend(
                 list(legend_handles.values()),
                 list(legend_handles.keys()),
                 loc="lower center",
                 bbox_to_anchor=(0.5, 0.0),
-                ncol=2,
+                ncol=len(legend_handles),
                 fontsize=8.5,
                 frameon=True,
             )
-            extra.append(leg)
-        fig.tight_layout(rect=(0.0, 0.10, 1.0, 0.92))
-        outputs.extend(_save_fig(fig, out_dir, f"e8_planned_vs_incremental_{ds}", extra_artists=extra))
+            extra_pi.append(leg)
+        fig.tight_layout(rect=(0.0, 0.10, 1.0, 0.92 if sup is not None else 0.98))
+        outputs.extend(_save_fig(fig, out_dir, f"e8_planned_vs_incremental_{ds}", extra_artists=extra_pi))
 
     return outputs
 

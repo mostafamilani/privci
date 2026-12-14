@@ -189,6 +189,9 @@ def test_e3_end_to_end_smoke_caching_and_plots(tmp_path: Path) -> None:
     # PrivCIR is tagged variant == "soft" and reports downstream ML metrics
     assert set(df[df["method"] == "privcir"]["variant"]) == {"soft"}
     assert not df[(df["metric"] == "auc") & (df["metric_key"] == "lr")].empty
+    assert not df[df["metric"] == "cmi_floor_sim"].empty
+    assert not df[df["metric"] == "cmi_floor_sim_p05"].empty
+    assert not df[df["metric"] == "cmi_floor_sim_p95"].empty
 
     # Cache hit idempotency & subset overwrite
     n_initial = len(df)
@@ -265,6 +268,12 @@ def test_e4_end_to_end_certification_ablations_and_plots(tmp_path: Path) -> None
     assert not df[df["metric"] == "extra_rejections_vs_sep"].empty
     assert not df[df["metric"] == "extra_rejections_vs_dsep"].empty
     assert not df[df["metric"] == "cmi_floor_sim"].empty
+    assert not df[df["metric"] == "cmi_floor_sim_p05"].empty
+    assert not df[df["metric"] == "cmi_floor_sim_p95"].empty
+    fl_p05 = float(df[df["metric"] == "cmi_floor_sim_p05"]["value"].iloc[0])
+    fl_mean = float(df[df["metric"] == "cmi_floor_sim"]["value"].iloc[0])
+    fl_p95 = float(df[df["metric"] == "cmi_floor_sim_p95"]["value"].iloc[0])
+    assert fl_p05 <= fl_mean <= fl_p95 + 1e-12
 
     # Deterministic cmi_floor_sim across repeated calls and --workers > 1
     out_w2 = tmp_path / "e4_w2"

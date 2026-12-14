@@ -16,7 +16,7 @@ import numpy as np
 import pandas as pd
 
 from privci_j.plots.plot_crossover import _METHOD_LABELS, _mean_ci95, _method_style
-from privci_j.plots.style import apply_pub_rc, save_fig as _save_fig
+from privci_j.plots.style import apply_pub_rc, log_mean_ci95, maybe_suptitle, save_fig as _save_fig
 
 apply_pub_rc()
 
@@ -125,38 +125,53 @@ def plot_runtime_vs_dim(
         msub = tot[tot["method"].astype(str) == m]
         if msub.empty:
             continue
-        xs = sorted(msub["dim_d"].unique())
-        ys, cis = [], []
-        for x in xs:
-            mu, hw = _mean_ci95(msub[msub["dim_d"] == x]["value"].to_numpy(dtype=float))
-            ys.append(max(1e-4, mu))
-            cis.append(hw)
         color, ls, marker = _method_style(m)
-        x_arr = np.asarray(xs, dtype=float)
-        y_arr = np.asarray(ys, dtype=float)
-        c_arr = np.asarray(cis, dtype=float)
-        ax0.plot(
-            x_arr,
-            y_arr,
-            color=color,
-            linestyle=ls,
-            marker=marker,
-            markersize=5,
-            linewidth=1.8,
-            label=_METHOD_LABELS.get(m, m),
-            zorder=3,
-        )
-        if np.any(c_arr > 0):
-            ax0.fill_between(
-                x_arr,
-                np.maximum(1e-4, y_arr - c_arr),
-                y_arr + c_arr,
-                color=color,
-                alpha=0.14,
-                zorder=2,
-            )
+        lbl_base = _METHOD_LABELS.get(m, m)
 
-    # Annotate PrivBayes degree 2 -> 1 transition when present
+        # Split PrivBayes when privbayes_degree changes (e.g. k=2 -> k=1 at d>=50)
+        is_pb = "privbayes" in m and "privbayes_degree" in msub.columns and msub["privbayes_degree"].notna().any()
+        if is_pb:
+            deg_groups = sorted(
+                [(int(deg), msub[msub["privbayes_degree"].astype(int) == int(deg)]) for deg in msub["privbayes_degree"].dropna().unique()],
+                key=lambda item: -item[0],
+            )
+        else:
+            deg_groups = [(None, msub)]
+
+        for g_idx, (deg_val, gsub) in enumerate(deg_groups):
+            xs = sorted(gsub["dim_d"].unique())
+            ys, lows, highs = [], [], []
+            for x in xs:
+                cen, lo, hi = log_mean_ci95(gsub[gsub["dim_d"] == x]["value"].to_numpy(dtype=float), floor=1e-4)
+                ys.append(cen)
+                lows.append(lo)
+                highs.append(hi)
+            x_arr = np.asarray(xs, dtype=float)
+            y_arr = np.asarray(ys, dtype=float)
+            use_ls = "--" if (deg_val is not None and deg_val == 1 and len(deg_groups) > 1) else ls
+            use_mfc = "white" if (deg_val is not None and deg_val == 1 and len(deg_groups) > 1) else color
+            lbl = (
+                f"{lbl_base} (k=1)"
+                if (deg_val is not None and deg_val == 1 and len(deg_groups) > 1)
+                else lbl_base
+            )
+            ax0.plot(
+                x_arr,
+                y_arr,
+                color=color,
+                linestyle=use_ls,
+                marker=marker,
+                markerfacecolor=use_mfc,
+                markeredgecolor=color,
+                markersize=5,
+                linewidth=1.8,
+                label=lbl,
+                zorder=3,
+            )
+            if np.any(np.asarray(highs) > np.asarray(lows)):
+                ax0.fill_between(x_arr, lows, highs, color=color, alpha=0.14, zorder=2)
+
+    # Annotate PrivBayes degree 2 -> 1 transition in bottom-right clear area
     pb_rows = tot[tot["method"].astype(str).str.contains("privbayes")].dropna(
         subset=["privbayes_degree"]
     )
@@ -168,14 +183,15 @@ def plot_runtime_vs_dim(
             ax0.axvline(d_trans, color="#5b2c6f", linestyle="--", linewidth=1.2, alpha=0.8)
             ax0.text(
                 d_trans * 0.93,
-                0.94,
-                f"PrivBayes\nk: 2 → 1 (d ≥ {d_trans})",
+                0.06,
+                f"PrivBayes k: 2 → 1 (d ≥ {d_trans})",
                 transform=ax0.get_xaxis_transform(),
                 color="#5b2c6f",
-                fontsize=8,
+                fontsize=7.8,
                 ha="right",
-                va="top",
-                bbox={"facecolor": "white", "alpha": 0.78, "edgecolor": "none", "pad": 1.5},
+                va="bottom",
+                bbox={"facecolor": "white", "alpha": 0.85, "edgecolor": "#d7bde2", "pad": 1.5},
+                zorder=5,
             )
 
     ax0.set_yscale("log")
@@ -241,7 +257,7 @@ def plot_runtime_vs_dim(
         ax1.set_xticklabels(bar_labels, fontsize=7.2, rotation=35, ha="right")
         ax1.set_ylim(0.0, 114.0)
         ax1.set_ylabel("Share of Runtime (% — total annotated above)")
-        ax1.set_title("Normalized Phase Breakdown Across d")
+        ax1.set_title("Normalized Phase Breakdown Across d (PB = PrivBayes)")
         ax1.grid(True, axis="y", linestyle=":", alpha=0.4)
         ax1.legend(loc="upper center", bbox_to_anchor=(0.5, -0.22), fontsize=7.5, ncol=4, frameon=True)
 
@@ -253,14 +269,15 @@ def plot_runtime_vs_dim(
             labels,
             loc="lower center",
             bbox_to_anchor=(0.5, 0.0),
-            ncol=min(3, len(labels)),
+            ncol=min(4, len(labels)),
             frameon=True,
             fontsize=8,
         )
         extra.append(leg)
-    title = fig.suptitle("Scalability with Dimensionality d", y=0.98)
-    extra.append(title)
-    fig.tight_layout(rect=(0.0, 0.14, 1.0, 0.93), w_pad=2.2)
+    title = maybe_suptitle(fig, "Scalability with Dimensionality d", y=0.98)
+    if title is not None:
+        extra.append(title)
+    fig.tight_layout(rect=(0.0, 0.14, 1.0, 0.94 if title is not None else 0.99), w_pad=2.0)
     outputs.extend(_save_fig(fig, out_dir, "e9_runtime_vs_dim", extra_artists=extra))
     return outputs
 
@@ -372,9 +389,10 @@ def plot_runtime_vs_constraints_and_n(
             fontsize=8,
         )
         extra.append(leg)
-    title = fig.suptitle("Runtime Scaling vs. |C|, Cardinality k, and Sample Size N", y=0.98)
-    extra.append(title)
-    fig.tight_layout(rect=(0.0, 0.12, 1.0, 0.93), w_pad=2.4)
+    title = maybe_suptitle(fig, "Runtime Scaling vs. |C|, Cardinality k, and Sample Size N", y=0.98)
+    if title is not None:
+        extra.append(title)
+    fig.tight_layout(rect=(0.0, 0.12, 1.0, 0.93 if title is not None else 0.99), w_pad=2.4)
     return list(_save_fig(fig, out_dir, "e9_runtime_scaling", extra_artists=extra))
 
 
@@ -417,9 +435,45 @@ def plot_admission_microbench(
         legend_handles.append(l0)
 
     d_ticks = sorted(micro_df["d"].unique())
+    has_legacy = (
+        "legacy_path_us_per_call" in micro_df.columns
+        and micro_df["legacy_path_us_per_call"].dropna().notna().any()
+    )
+    if has_legacy:
+        leg_sub = micro_df[
+            (micro_df["n_constraints"] == nc_vals[0])
+            & micro_df["legacy_path_us_per_call"].notna()
+        ].sort_values("d")
+        if not leg_sub.empty:
+            l_leg, = ax0.plot(
+                leg_sub["d"],
+                leg_sub["legacy_path_us_per_call"],
+                color="#d62728",
+                marker="X",
+                linestyle="--",
+                linewidth=2.0,
+                markersize=6.0,
+                label=f"Legacy path-enum (|C|={nc_vals[0]})",
+                zorder=5,
+            )
+            legend_handles.append(l_leg)
+            if "legacy_over_sep_ratio" in leg_sub.columns:
+                max_row = leg_sub.sort_values("d").iloc[-1]
+                ax0.text(
+                    0.04,
+                    0.93,
+                    f"SepIndex is ~{float(max_row['legacy_over_sep_ratio']):.0f}× faster\nthan path enum at d={int(max_row['d'])}",
+                    transform=ax0.transAxes,
+                    ha="left",
+                    va="top",
+                    fontsize=8.0,
+                    color="#922b21",
+                    bbox={"facecolor": "white", "alpha": 0.88, "edgecolor": "#f5b7b1", "pad": 2.0},
+                )
+
     for ax, title_s in (
-        (ax0, "MultiSepIndex.admits (Union-Find, O(1))"),
-        (ax1, "DSepIndex.admits (NetworkX DAG, O(d))"),
+        (ax0, r"Undirected Admission (Union-Find: $O(|C|\cdot|\mathrm{scope}|\cdot\alpha)$)"),
+        (ax1, "Directed Admission (DSepIndex / NetworkX DAG)"),
     ):
         ax.set_yscale("log")
         _set_log_int_xticks(ax, d_ticks, base=10)
@@ -428,20 +482,10 @@ def plot_admission_microbench(
         ax.grid(True, which="both", linestyle=":", alpha=0.4)
     ax0.set_ylabel("Latency per admits() call (µs, shared log scale)")
 
-    med_ratio = float((micro_df["dsep_us_per_call"] / np.maximum(micro_df["multi_sep_us_per_call"], 1e-12)).median())
-    ax0.text(
-        0.04,
-        0.93,
-        f"Union-Find is ~{med_ratio:.0f}× faster (median)",
-        transform=ax0.transAxes,
-        ha="left",
-        va="top",
-        fontsize=8.2,
-        color="#1b4f72",
-        bbox={"facecolor": "white", "alpha": 0.85, "edgecolor": "#aed6f1", "pad": 2.0},
-    )
-
-    title = fig.suptitle("Standalone Admission-Test Micro-Benchmark (Shared Scale)", y=0.98)
+    extra_mb: list[Any] = []
+    title = maybe_suptitle(fig, "Standalone Admission-Test Micro-Benchmark (Shared Scale)", y=0.98)
+    if title is not None:
+        extra_mb.append(title)
     leg = fig.legend(
         handles=legend_handles,
         loc="lower center",
@@ -450,8 +494,9 @@ def plot_admission_microbench(
         fontsize=8.2,
         frameon=True,
     )
-    fig.tight_layout(rect=(0.0, 0.10, 1.0, 0.93), w_pad=2.2)
-    return list(_save_fig(fig, out_dir, "e9_admission_microbench", extra_artists=[title, leg]))
+    extra_mb.append(leg)
+    fig.tight_layout(rect=(0.0, 0.10, 1.0, 0.93 if title is not None else 0.98), w_pad=2.2)
+    return list(_save_fig(fig, out_dir, "e9_admission_microbench", extra_artists=extra_mb))
 
 
 def plot_aim_rejections_and_memory(
@@ -488,15 +533,19 @@ def plot_aim_rejections_and_memory(
         if not anc_frac.empty:
             sub_frac = anc_frac
         struct = [m for m in _ordered_methods(sub_frac["method"].unique()) if m.startswith("privci_")]
+        pos_pcts = 100.0 * sub_frac["value"].to_numpy(dtype=float)
+        pos_pcts = pos_pcts[np.isfinite(pos_pcts) & (pos_pcts > 0.0)]
+        y_floor_pct = max(1e-4, min(1e-3, 0.5 * float(np.min(pos_pcts)))) if pos_pcts.size else 1e-4
         for m in struct:
             msub = sub_frac[sub_frac["method"].astype(str) == m]
             xs = sorted(msub["dim_d"].unique())
             ys, lows, highs = [], [], []
             for x in xs:
-                mu, hw = _mean_ci95(100.0 * msub[msub["dim_d"] == x]["value"].to_numpy(dtype=float))
-                ys.append(max(1e-2, mu))
-                lows.append(max(1e-2, mu - hw))
-                highs.append(max(1e-2, mu + hw))
+                vals = 100.0 * msub[msub["dim_d"] == x]["value"].to_numpy(dtype=float)
+                cen, lo, hi = log_mean_ci95(vals, floor=y_floor_pct)
+                ys.append(cen)
+                lows.append(lo)
+                highs.append(hi)
             color, ls, marker = _method_style(m)
             x_arr = np.asarray(xs, dtype=float)
             y_arr = np.asarray(ys, dtype=float)
@@ -504,7 +553,7 @@ def plot_aim_rejections_and_memory(
             if np.any(np.asarray(highs) > np.asarray(lows)):
                 ax0.fill_between(x_arr, lows, highs, color=color, alpha=0.14, zorder=2)
         ax0.set_yscale("log")
-        ax0.set_ylim(1e-2, 120.0)
+        ax0.set_ylim(y_floor_pct, 120.0)
         _set_log_int_xticks(ax0, sorted(sub_frac["dim_d"].unique()), base=10)
         ax0.set_xlabel("Dimensionality d (log scale)")
         ax0.set_ylabel("Admission Time (% of Total Runtime, log)")
@@ -556,9 +605,12 @@ def plot_aim_rejections_and_memory(
         ax1.grid(True, which="both", linestyle=":", alpha=0.45)
         ax1.legend(loc="best", fontsize=8, frameon=True)
 
-    title = fig.suptitle("Admission Overhead & Candidate Rejections vs. Dimensionality", y=0.98)
-    fig.tight_layout(rect=(0.0, 0.04, 1.0, 0.93), w_pad=2.2)
-    return list(_save_fig(fig, out_dir, "e9_admission_overhead", extra_artists=[title]))
+    extra_oh: list[Any] = []
+    title = maybe_suptitle(fig, "Admission Overhead & Candidate Rejections vs. Dimensionality", y=0.98)
+    if title is not None:
+        extra_oh.append(title)
+    fig.tight_layout(rect=(0.0, 0.04, 1.0, 0.93 if title is not None else 0.99), w_pad=2.2)
+    return list(_save_fig(fig, out_dir, "e9_admission_overhead", extra_artists=extra_oh))
 
 
 def generate_runtime_plots(
