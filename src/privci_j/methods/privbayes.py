@@ -23,6 +23,7 @@ from privci_j.seeding import set_global_seed
 
 PrivBayesAdmissionMode = Literal["dsep", "moral"]
 NoiseMechanism = Literal["gaussian", "laplace"]
+OrderingMode = Literal["random", "ci_endpoints"]
 
 
 def mi_sensitivity(n_tuples: int, child_card: int, parent_card: int) -> float:
@@ -212,6 +213,7 @@ class PrivBayes(Synthesizer):
         budget_split: tuple[float, float] = (0.5, 0.5),
         noise_mechanism: NoiseMechanism = "gaussian",
         max_family_cells: int | None = None,
+        ordering_mode: OrderingMode = "random",
     ) -> None:
         if isinstance(degree, bool) or not isinstance(degree, (int, np.integer)) or int(degree) < 0:
             raise ValueError(f"degree must be an integer >= 0, got {degree!r}.")
@@ -228,11 +230,16 @@ class PrivBayes(Synthesizer):
             )
         if max_family_cells is not None and int(max_family_cells) < 1:
             raise ValueError(f"max_family_cells must be >= 1, got {max_family_cells!r}.")
+        if ordering_mode not in ("random", "ci_endpoints"):
+            raise ValueError(
+                f"ordering_mode must be 'random' or 'ci_endpoints', got {ordering_mode!r}."
+            )
 
         self.degree = int(degree)
         self.budget_split = weights
         self.noise_mechanism: NoiseMechanism = noise_mechanism
         self.max_family_cells = int(max_family_cells) if max_family_cells is not None else None
+        self.ordering_mode: OrderingMode = ordering_mode
 
     def _build_admission(
         self,
@@ -295,9 +302,25 @@ class PrivBayes(Synthesizer):
             rho_struct = rho_safe * self.budget_split[0]
             rho_cpt = rho_safe * self.budget_split[1]
 
-        # Step 1: Data-independent random root attribute (0 DP cost)
-        root_idx = int(seed_state.np_rng.integers(0, d))
-        root = attrs[root_idx]
+        # Step 1: Data-independent root attribute (0 DP cost)
+        use_ci_tiers = self.ordering_mode == "ci_endpoints" and bool(constraints)
+        if use_ci_tiers:
+            z_all = {a for c in constraints for a in c.Z}
+            xy_all = {a for c in constraints for a in (*c.X, *c.Y)} - z_all
+            tier0_z = [a for a in attrs if a in z_all]
+            tier1_xy = [a for a in attrs if a in xy_all]
+            tier2_free = [a for a in attrs if a not in z_all and a not in xy_all]
+            ci_tiers: tuple[set[str], ...] = (
+                set(tier0_z),
+                set(tier1_xy),
+                set(tier2_free),
+            )
+            first_tier = tier0_z or tier1_xy or tier2_free
+            root = first_tier[int(seed_state.np_rng.integers(0, len(first_tier)))]
+        else:
+            ci_tiers = ()
+            root_idx = int(seed_state.np_rng.integers(0, d))
+            root = attrs[root_idx]
         visited_order: list[str] = [root]
         dag_parents: dict[str, tuple[str, ...]] = {root: ()}
         remaining: list[str] = [a for a in attrs if a != root]
@@ -318,9 +341,16 @@ class PrivBayes(Synthesizer):
             candidates: list[tuple[str, tuple[str, ...]]] = []
             n_rejected_round = 0
 
+            if use_ci_tiers:
+                rem_set = set(remaining)
+                active_tier = next((t for t in ci_tiers if t & rem_set), rem_set)
+                step_remaining = [a for a in remaining if a in active_tier]
+            else:
+                step_remaining = remaining
+
             t_enum_start = time.perf_counter()
             round_adm_time = 0.0
-            for child in remaining:
+            for child in step_remaining:
                 child_cands: list[tuple[str, tuple[str, ...]]] = []
                 for s in range(max_s, -1, -1):
                     if s == 0:
@@ -562,6 +592,7 @@ class PrivBayes(Synthesizer):
             "n_rejected_per_round": n_rejected_per_round,
             "n_rejected_total": int(sum(n_rejected_per_round)),
             "admission_mode": adm_mode,
+            "ordering_mode": self.ordering_mode,
             "degree": self.degree,
             "noise_mechanism": self.noise_mechanism,
             "cpt_uniform_fallback_count": int(cpt_uniform_fallback_count),
@@ -586,13 +617,14 @@ class PrivCIPrivBayes(PrivBayes):
         self,
         *,
         admission_mode: PrivBayesAdmissionMode = "dsep",
+        ordering_mode: OrderingMode = "ci_endpoints",
         **kwargs: Any,
     ) -> None:
         if admission_mode not in ("dsep", "moral"):
             raise ValueError(
                 f"admission_mode must be 'dsep' or 'moral', got {admission_mode!r}."
             )
-        super().__init__(**kwargs)
+        super().__init__(ordering_mode=ordering_mode, **kwargs)
         self.admission_mode: PrivBayesAdmissionMode = admission_mode
         self.name = (
             "privci_privbayes" if admission_mode == "dsep" else "privci_privbayes_moral"

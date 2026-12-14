@@ -15,6 +15,9 @@ import numpy as np
 import pandas as pd
 
 from privci_j.plots.plot_crossover import _METHOD_LABELS, _mean_ci95, _method_style
+from privci_j.plots.style import apply_pub_rc, pretty_dataset_label, save_fig as _save_fig
+
+apply_pub_rc()
 
 _CERT_LABELS: dict[str, str] = {
     **_METHOD_LABELS,
@@ -23,25 +26,6 @@ _CERT_LABELS: dict[str, str] = {
     "privci_aim_direct_only": "PrivCI-AIM (direct-only)",
     "privci_aim_planned": "PrivCI-AIM (planned)",
 }
-
-
-def _save_fig(
-    fig: plt.Figure,
-    out_dir: Path,
-    stem: str,
-    *,
-    extra_artists: Sequence[Any] | None = None,
-) -> tuple[Path, Path]:
-    out_dir.mkdir(parents=True, exist_ok=True)
-    pdf_path = out_dir / f"{stem}.pdf"
-    png_path = out_dir / f"{stem}.png"
-    save_kwargs: dict[str, Any] = {"bbox_inches": "tight", "pad_inches": 0.10}
-    if extra_artists:
-        save_kwargs["bbox_extra_artists"] = list(extra_artists)
-    fig.savefig(pdf_path, **save_kwargs)
-    fig.savefig(png_path, dpi=200, **save_kwargs)
-    plt.close(fig)
-    return pdf_path, png_path
 
 
 def _filter_datasets(df: pd.DataFrame, datasets: Sequence[str] | None) -> pd.DataFrame:
@@ -65,7 +49,13 @@ def plot_model_vs_table_cmi(
     outputs: list[Path] = []
     ds_list = sorted(work["dataset"].astype(str).unique())
 
-    def _draw_panel(ax: plt.Axes, ds_df: pd.DataFrame, title: str) -> None:
+    def _draw_panel(
+        ax: plt.Axes,
+        ds_df: pd.DataFrame,
+        title: str,
+        *,
+        exact_floor_labels: bool = True,
+    ) -> None:
         primary_c = str(ds_df["constraint_set"].iloc[0])
         m_df = ds_df[
             (ds_df["metric"].astype(str) == "model_cmi")
@@ -90,21 +80,86 @@ def plot_model_vs_table_cmi(
         cmi_floor_val = float(floor_df["value"].mean()) if not floor_df.empty else None
         cmi_floor_sim_val = float(floor_sim_df["value"].mean()) if not floor_sim_df.empty else None
 
-        for method in sorted(merged["method"].astype(str).unique()):
+        uniq_methods = sorted(merged["method"].astype(str).unique())
+        cert_methods = [
+            m
+            for m in uniq_methods
+            if float(merged[merged["method"].astype(str) == m]["model_cmi"].median()) <= 1e-8
+        ]
+        cert_x_map: dict[str, float] = {}
+        if cert_methods:
+            log_xs = np.linspace(-12.55, -11.45, len(cert_methods))
+            for m, lx in zip(cert_methods, log_xs):
+                cert_x_map[m] = 10.0 ** float(lx)
+
+        for method in uniq_methods:
             sub = merged[merged["method"].astype(str) == method]
             color, _, marker = _method_style(method)
-            xs = np.clip(sub["model_cmi"].to_numpy(dtype=np.float64), 1e-12, None)
+            raw_x = sub["model_cmi"].to_numpy(dtype=np.float64)
+            base_x = cert_x_map.get(method, 1e-12)
+            xs = np.where(raw_x <= 1e-12, base_x, np.clip(raw_x, 1e-12, None))
             ys = np.clip(sub["table_cmi"].to_numpy(dtype=np.float64), 1e-12, None)
             ax.scatter(
                 xs,
                 ys,
-                s=28,
+                s=30,
                 color=color,
                 marker=marker,
-                alpha=0.75,
+                alpha=0.78,
                 label=_CERT_LABELS.get(method, method),
                 zorder=3,
             )
+
+        ax.set_xscale("log")
+        ax.set_yscale("log")
+        ax.relim()
+        ax.autoscale_view()
+        x_lo = min(ax.get_xlim()[0], 1.5e-13)
+        x_hi = max(ax.get_xlim()[1], 5e-2)
+        ax.set_xlim(x_lo, x_hi)
+        ax.axvspan(x_lo, 1e-8, facecolor="#edf7ed", alpha=0.45, zorder=0)
+        ax.axvspan(1e-8, x_hi, facecolor="#fdecea", alpha=0.35, zorder=0)
+        ax.text(
+            3e-13,
+            0.96,
+            "Certified\n(Model CMI ≤ 10⁻⁸)",
+            transform=ax.get_xaxis_transform(),
+            ha="left",
+            va="top",
+            fontsize=7.5,
+            color="#1e6b34",
+        )
+        ax.text(
+            x_hi * 0.65,
+            0.96,
+            "Violating",
+            transform=ax.get_xaxis_transform(),
+            ha="right",
+            va="top",
+            fontsize=7.5,
+            color="#b03a2e",
+        )
+
+        # Call out false-safe direct-only points that appear below the sampling floor
+        if cmi_floor_val is not None:
+            dir_sub = merged[merged["method"].astype(str) == "privci_aim_direct_only"]
+            false_safe = dir_sub[
+                (dir_sub["model_cmi"] > 1e-8) & (dir_sub["table_cmi"] <= cmi_floor_val)
+            ]
+            if not false_safe.empty:
+                fx = float(false_safe["model_cmi"].median())
+                fy = float(false_safe["table_cmi"].median())
+                ax.annotate(
+                    "False-safe table CMI\n(direct-only violates model)",
+                    xy=(fx, fy),
+                    xytext=(fx * 0.015, max(fy * 0.35, 1e-4)),
+                    fontsize=6.8,
+                    color="#922b21",
+                    ha="right",
+                    arrowprops={"arrowstyle": "->", "color": "#922b21", "lw": 0.9},
+                    bbox={"facecolor": "white", "alpha": 0.80, "edgecolor": "#f5b7b1", "pad": 1.5},
+                    zorder=5,
+                )
 
         ax.axvline(
             1e-8,
@@ -116,29 +171,29 @@ def plot_model_vs_table_cmi(
             zorder=2,
         )
         if cmi_floor_val is not None and cmi_floor_val > 0.0:
+            lbl_asym = f"Asymptotic floor ({cmi_floor_val:.2e})" if exact_floor_labels else "Asymptotic floor"
             ax.axhline(
                 cmi_floor_val,
                 color="#333333",
                 linestyle=":",
                 linewidth=1.2,
                 alpha=0.8,
-                label=f"Asymptotic floor ({cmi_floor_val:.2e})",
+                label=lbl_asym,
                 zorder=2,
             )
         if cmi_floor_sim_val is not None and cmi_floor_sim_val > 0.0:
+            lbl_sim = f"Simulated floor ({cmi_floor_sim_val:.2e})" if exact_floor_labels else "Simulated floor"
             ax.axhline(
                 cmi_floor_sim_val,
                 color="#79706e",
                 linestyle="-.",
                 linewidth=1.1,
                 alpha=0.75,
-                label=f"Simulated floor ({cmi_floor_sim_val:.2e})",
+                label=lbl_sim,
                 zorder=2,
             )
 
-        ax.set_xscale("log")
-        ax.set_yscale("log")
-        ax.set_xlabel(r"Model CMI (nats, clamped $\geq 10^{-12}$)", fontsize=9.5)
+        ax.set_xlabel(r"Model CMI (nats; exact 0 jittered near $10^{-12}$)", fontsize=9.5)
         ax.set_ylabel("Table CMI (nats, log scale)", fontsize=9.5)
         ax.set_title(title, fontsize=10.5)
         ax.grid(True, which="both", linestyle="--", alpha=0.35, zorder=0)
@@ -146,7 +201,7 @@ def plot_model_vs_table_cmi(
     for ds in ds_list:
         ds_df = work[work["dataset"].astype(str) == ds]
         fig, ax = plt.subplots(figsize=(6.8, 4.8))
-        _draw_panel(ax, ds_df, f"E4 Certification ({ds}): Model CMI vs Table CMI")
+        _draw_panel(ax, ds_df, f"Certification ({pretty_dataset_label(ds)}): Model CMI vs. Table CMI", exact_floor_labels=True)
         handles, _ = ax.get_legend_handles_labels()
         extra: list[Any] = []
         if handles:
@@ -164,19 +219,28 @@ def plot_model_vs_table_cmi(
         outputs.extend([pdf_p, png_p])
 
     if len(ds_list) > 1:
+        n_cols = min(3, len(ds_list))
+        n_rows = int(np.ceil(len(ds_list) / float(n_cols)))
         fig, axes = plt.subplots(
-            1, len(ds_list), figsize=(max(6.4, 4.8 * len(ds_list)), 4.6), sharey=True
+            n_rows, n_cols, figsize=(max(6.4, 4.7 * n_cols), 4.2 * n_rows), sharey=True, squeeze=False
         )
-        axes_arr = np.atleast_1d(axes).ravel()
+        axes_arr = axes.ravel()
         handle_map: dict[str, Any] = {}
         for idx, ds in enumerate(ds_list):
-            _draw_panel(axes_arr[idx], work[work["dataset"].astype(str) == ds], ds)
-            if idx > 0:
+            _draw_panel(
+                axes_arr[idx],
+                work[work["dataset"].astype(str) == ds],
+                pretty_dataset_label(ds),
+                exact_floor_labels=False,
+            )
+            if idx % n_cols != 0:
                 axes_arr[idx].set_ylabel("")
             for h, lbl in zip(*axes_arr[idx].get_legend_handles_labels()):
                 handle_map.setdefault(lbl, h)
+        for ax in axes_arr[len(ds_list):]:
+            ax.axis("off")
         extra_all: list[Any] = []
-        sup = fig.suptitle("E4 Certification: Model CMI vs Table CMI", fontsize=11.5, y=0.98)
+        sup = fig.suptitle("Certification: Exact Model CMI vs. Empirical Table CMI", fontsize=11.5, y=0.99)
         extra_all.append(sup)
         if handle_map:
             lbls = list(handle_map.keys())
@@ -190,7 +254,8 @@ def plot_model_vs_table_cmi(
                 frameon=True,
             )
             extra_all.append(leg)
-            fig.tight_layout(rect=(0.0, 0.12, 1.0, 0.94))
+            rect_bottom = 0.19 if n_rows == 1 else 0.14
+            fig.tight_layout(rect=(0.0, rect_bottom, 1.0, 0.94))
         else:
             fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.94))
         pdf_p, png_p = _save_fig(
@@ -234,8 +299,11 @@ def plot_violation_rates(
     ax.set_xticks(x)
     ax.set_xticklabels(labels, rotation=28, ha="right", fontsize=8.5)
     ax.set_ylim(0.0, 112.0)
+    if np.any(rates <= 0.0) and np.any(rates > 0.0):
+        split_v = next(i for i, r_val in enumerate(rates) if r_val > 0.0)
+        ax.axvline(split_v - 0.5, color="#7f8c8d", linestyle="--", linewidth=1.1, alpha=0.8)
     ax.set_ylabel("Exact CI Violation Rate (%)", fontsize=10)
-    ax.set_title("E4 Certification: Fraction of Runs with Model CMI > 1e-8", fontsize=11)
+    ax.set_title("Exact CI Violation Rate Across All Runs (Model CMI > 10⁻⁸)", fontsize=11)
     ax.grid(True, axis="y", linestyle="--", alpha=0.35, zorder=0)
     fig.tight_layout()
     pdf_p, png_p = _save_fig(fig, out_dir, "certification_violation_rates")
@@ -248,7 +316,7 @@ def plot_ablation_rejections(
     out_dir: Path,
     datasets: Sequence[str] | None = None,
 ) -> list[Path]:
-    """Compare rejected candidates and utility across wrong-graph and moral-graph ablations."""
+    """Compare paired rejection and fidelity deltas of stricter/weaker admission ablations per dataset."""
     work = _filter_datasets(df, datasets)
     if work.empty:
         return []
@@ -276,77 +344,114 @@ def plot_ablation_rejections(
     if rej_df.empty:
         return []
 
+    # Build paired comparisons (ablation vs exact admission baseline) per dataset
+    pairs: list[tuple[str, str, str, str]] = []
+    avail_set = set(present)
+    if {"privci_aim", "privci_aim_triangulated"}.issubset(avail_set):
+        pairs.append(("privci_aim_triangulated", "privci_aim", "Triangulated\nvs. SepIndex", "#1f7a7a"))
+    if {"privci_aim", "privci_aim_direct_only"}.issubset(avail_set):
+        pairs.append(("privci_aim_direct_only", "privci_aim", "Direct-only\nvs. SepIndex", "#c0392b"))
+    if {"privci_privbayes", "privci_privbayes_moral"}.issubset(avail_set):
+        pairs.append(("privci_privbayes_moral", "privci_privbayes", "Moral graph\nvs. d-sep", "#7d3c98"))
+
+    ds_list = sorted(rej_df["dataset"].astype(str).unique())
+    if not pairs:
+        # Fallback: per-method bars if pairs aren't both present
+        n_cols = 2 if not tvd_df.empty else 1
+        fig, axes = plt.subplots(1, n_cols, figsize=(5.8 * n_cols, 4.4))
+        axes_arr = np.atleast_1d(axes).ravel()
+        x = np.arange(len(present), dtype=np.float64)
+        colors = [_method_style(m)[0] for m in present]
+        labels = [_CERT_LABELS.get(m, m) for m in present]
+        rej_means, rej_cis = zip(*[_mean_ci95(rej_df[rej_df["method"].astype(str) == m]["value"].to_numpy(dtype=np.float64)) for m in present])
+        axes_arr[0].bar(x, rej_means, yerr=rej_cis, capsize=3, color=colors, edgecolor="#222222", linewidth=0.7, zorder=3)
+        axes_arr[0].set_xticks(x)
+        axes_arr[0].set_xticklabels(labels, rotation=24, ha="right", fontsize=8)
+        axes_arr[0].set_ylabel("Mean Rejected Candidates", fontsize=9.5)
+        axes_arr[0].set_title("Candidate Rejections by Admission Test", fontsize=10.5)
+        axes_arr[0].grid(True, axis="y", linestyle="--", alpha=0.35, zorder=0)
+        fig.tight_layout()
+        pdf_p, png_p = _save_fig(fig, out_dir, "certification_ablation_rejections")
+        return [pdf_p, png_p]
+
+    join_cols = ["dataset", "fold", "eps", "seed"]
     n_cols = 2 if not tvd_df.empty else 1
-    fig, axes = plt.subplots(1, n_cols, figsize=(5.8 * n_cols, 4.4))
+    fig, axes = plt.subplots(1, n_cols, figsize=(max(6.2, (1.6 * len(ds_list) + 2.5) * n_cols), 4.6))
     axes_arr = np.atleast_1d(axes).ravel()
-    x = np.arange(len(present), dtype=np.float64)
-    colors = [_method_style(m)[0] for m in present]
-    labels = [_CERT_LABELS.get(m, m) for m in present]
+    x_ds = np.arange(len(ds_list), dtype=np.float64)
+    w = 0.72 / max(1, len(pairs))
 
-    # Panel 1: mean total rejected candidates
-    rej_means, rej_cis = [], []
-    for m in present:
-        m_v, ci = _mean_ci95(
-            rej_df[rej_df["method"].astype(str) == m]["value"].to_numpy(dtype=np.float64)
-        )
-        rej_means.append(m_v)
-        rej_cis.append(ci)
-    rej_m_arr = np.asarray(rej_means, dtype=np.float64)
-    rej_c_arr = np.asarray(rej_cis, dtype=np.float64)
-    rej_yerr = (
-        np.vstack([np.minimum(np.maximum(rej_m_arr, 0.0), rej_c_arr), rej_c_arr])
-        if np.any(rej_c_arr > 0.0)
-        else None
-    )
-    axes_arr[0].bar(
-        x,
-        rej_means,
-        yerr=rej_yerr,
-        capsize=3,
-        color=colors,
-        edgecolor="#222222",
-        linewidth=0.7,
-        zorder=3,
-    )
-    axes_arr[0].set_xticks(x)
-    axes_arr[0].set_xticklabels(labels, rotation=24, ha="right", fontsize=8)
-    axes_arr[0].set_ylabel("Mean Rejected Candidates", fontsize=9.5)
-    axes_arr[0].set_title("Candidate Rejections by Admission Test", fontsize=10.5)
-    axes_arr[0].grid(True, axis="y", linestyle="--", alpha=0.35, zorder=0)
+    for p_idx, (m_abl, m_base, p_lbl, p_col) in enumerate(pairs):
+        offset = (p_idx - (len(pairs) - 1) / 2.0) * w
+        rej_diffs_m, rej_diffs_ci = [], []
+        tvd_diffs_m, tvd_diffs_ci = [], []
+        for ds in ds_list:
+            ra = rej_df[(rej_df["dataset"] == ds) & (rej_df["method"] == m_abl)][join_cols + ["value"]].rename(columns={"value": "a"})
+            rb = rej_df[(rej_df["dataset"] == ds) & (rej_df["method"] == m_base)][join_cols + ["value"]].rename(columns={"value": "b"})
+            rm = ra.merge(rb, on=join_cols, how="inner")
+            m_v, c_v = _mean_ci95((rm["a"] - rm["b"]).to_numpy(dtype=np.float64)) if not rm.empty else (0.0, 0.0)
+            rej_diffs_m.append(m_v)
+            rej_diffs_ci.append(c_v)
 
-    if n_cols == 2:
-        tvd_means, tvd_cis = [], []
-        for m in present:
-            m_v, ci = _mean_ci95(
-                tvd_df[tvd_df["method"].astype(str) == m]["value"].to_numpy(dtype=np.float64)
-            )
-            tvd_means.append(m_v)
-            tvd_cis.append(ci)
-        tvd_m_arr = np.asarray(tvd_means, dtype=np.float64)
-        tvd_c_arr = np.asarray(tvd_cis, dtype=np.float64)
-        tvd_yerr = (
-            np.vstack([np.minimum(np.maximum(tvd_m_arr, 0.0), tvd_c_arr), tvd_c_arr])
-            if np.any(tvd_c_arr > 0.0)
-            else None
-        )
-        axes_arr[1].bar(
-            x,
-            tvd_means,
-            yerr=tvd_yerr,
+            if n_cols == 2:
+                ta = tvd_df[(tvd_df["dataset"] == ds) & (tvd_df["method"] == m_abl)][join_cols + ["value"]].rename(columns={"value": "a"})
+                tb = tvd_df[(tvd_df["dataset"] == ds) & (tvd_df["method"] == m_base)][join_cols + ["value"]].rename(columns={"value": "b"})
+                tm = ta.merge(tb, on=join_cols, how="inner")
+                tm_v, tc_v = _mean_ci95((tm["a"] - tm["b"]).to_numpy(dtype=np.float64)) if not tm.empty else (0.0, 0.0)
+                tvd_diffs_m.append(tm_v)
+                tvd_diffs_ci.append(tc_v)
+
+        axes_arr[0].bar(
+            x_ds + offset,
+            rej_diffs_m,
+            width=w * 0.90,
+            yerr=rej_diffs_ci if any(c > 0 for c in rej_diffs_ci) else None,
             capsize=3,
-            color=colors,
+            color=p_col,
             edgecolor="#222222",
             linewidth=0.7,
+            label=p_lbl.replace("\n", " "),
             zorder=3,
         )
-        axes_arr[1].set_xticks(x)
-        axes_arr[1].set_xticklabels(labels, rotation=24, ha="right", fontsize=8)
-        axes_arr[1].set_ylabel("2-way TVD to OptRepair", fontsize=9.5)
-        axes_arr[1].set_title("Fidelity Cost of Stricter Checks", fontsize=10.5)
-        axes_arr[1].grid(True, axis="y", linestyle="--", alpha=0.35, zorder=0)
+        if n_cols == 2:
+            axes_arr[1].bar(
+                x_ds + offset,
+                tvd_diffs_m,
+                width=w * 0.90,
+                yerr=tvd_diffs_ci if any(c > 0 for c in tvd_diffs_ci) else None,
+                capsize=3,
+                color=p_col,
+                edgecolor="#222222",
+                linewidth=0.7,
+                label=p_lbl.replace("\n", " "),
+                zorder=3,
+            )
 
-    fig.tight_layout()
-    pdf_p, png_p = _save_fig(fig, out_dir, "certification_ablation_rejections")
+    for ax in axes_arr:
+        ax.axhline(0.0, color="#333333", linestyle="-", linewidth=0.9, zorder=2)
+        ax.set_xticks(x_ds)
+        ax.set_xticklabels([pretty_dataset_label(ds) for ds in ds_list], rotation=18, ha="right", fontsize=8.8)
+        ax.grid(True, axis="y", linestyle="--", alpha=0.35, zorder=0)
+
+    axes_arr[0].set_ylabel(r"$\Delta$ Rejected Candidates (Ablation $-$ Exact)", fontsize=9.5)
+    axes_arr[0].set_title("Paired Rejection Difference per Dataset", fontsize=10.5)
+    if n_cols == 2:
+        axes_arr[1].set_ylabel(r"$\Delta$ 2-way TVD to OptRepair (>0: worse)", fontsize=9.5)
+        axes_arr[1].set_title("Paired Fidelity Cost of Wrong Graph", fontsize=10.5)
+
+    handles, lbls = axes_arr[0].get_legend_handles_labels()
+    sup = fig.suptitle("Wrong-Graph & Moral-Graph Ablations (Paired Against Exact Admission)", fontsize=11.5, y=0.99)
+    leg = fig.legend(
+        handles,
+        lbls,
+        loc="lower center",
+        bbox_to_anchor=(0.5, 0.0),
+        ncol=len(lbls),
+        fontsize=8.2,
+        frameon=True,
+    )
+    fig.tight_layout(rect=(0.0, 0.09, 1.0, 0.93))
+    pdf_p, png_p = _save_fig(fig, out_dir, "certification_ablation_rejections", extra_artists=[sup, leg])
     return [pdf_p, png_p]
 
 

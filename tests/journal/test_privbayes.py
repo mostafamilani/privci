@@ -240,6 +240,32 @@ def test_privci_privbayes_collider_retention_vs_moral_rejection() -> None:
     assert retained_seed is not None, "Expected dsep PrivCI-PrivBayes to retain collider X->W<-Y."
 
 
+def test_privci_privbayes_ci_endpoints_ordering_discovers_b4_proxy_collider() -> None:
+    """Default ci_endpoints ordering lets d-sep discover W1 collider on B4 while moral blocks it."""
+    from privci_j.benchmarks.synthetic import B4Spec, generate_b4_dataset
+
+    b4 = generate_b4_dataset(B4Spec(a=0.8, b=0.8, c=0.0, m=1, k=2, d=6), n=2000, seed=0)
+    c = b4.spec.constraints[0]
+    rho = eps_delta_to_rho(5.0, 1e-9)
+
+    res_dsep = PrivCIPrivBayes(admission_mode="dsep", degree=2).fit(
+        b4.train, b4.domain, [c], rho=rho, seed=0
+    )
+    res_moral = PrivCIPrivBayes(admission_mode="moral", degree=2).fit(
+        b4.train, b4.domain, [c], rho=rho, seed=0
+    )
+
+    assert res_dsep.structure["ordering_mode"] == "ci_endpoints"
+    assert res_moral.structure["ordering_mode"] == "ci_endpoints"
+    assert res_dsep.ledger.spent <= rho + 1e-12
+    assert res_moral.ledger.spent <= rho + 1e-12
+    assert exact_model_cmi(res_dsep.model, c) <= 1e-8
+    assert exact_model_cmi(res_moral.model, c) <= 1e-8
+    assert "W1" in res_dsep.structure["proxy_colliders"]
+    assert res_moral.structure["proxy_colliders"] == []
+    assert res_moral.structure["n_rejected_total"] > res_dsep.structure["n_rejected_total"]
+
+
 def test_privci_privbayes_empty_z_and_multiple_constraints() -> None:
     """Supports empty Z=[], zero-sensitivity fallback, multiple constraints, and zero constraints."""
     rng = np.random.default_rng(88)

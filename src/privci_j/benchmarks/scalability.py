@@ -185,16 +185,29 @@ def default_b5_scenarios(preset: Literal["fast", "base"] = "fast") -> list[B5Spe
         ]
     elif preset == "base":
         specs = [
+            B5Spec(d=6, k=2, n=10_000, n_constraints=1, sweep="dim"),
             B5Spec(d=10, k=2, n=10_000, n_constraints=1, sweep="dim"),
+            B5Spec(d=15, k=2, n=10_000, n_constraints=1, sweep="dim"),
             B5Spec(d=20, k=2, n=10_000, n_constraints=1, sweep="anchor"),
+            B5Spec(d=30, k=2, n=10_000, n_constraints=1, sweep="dim"),
             B5Spec(d=50, k=2, n=10_000, n_constraints=1, sweep="dim"),
+            B5Spec(d=75, k=2, n=10_000, n_constraints=1, sweep="dim"),
             B5Spec(d=100, k=2, n=10_000, n_constraints=1, sweep="dim"),
             B5Spec(d=20, k=2, n=10_000, n_constraints=2, sweep="constraints"),
             B5Spec(d=20, k=2, n=10_000, n_constraints=3, sweep="constraints"),
+            B5Spec(d=20, k=2, n=10_000, n_constraints=4, sweep="constraints"),
             B5Spec(d=20, k=2, n=10_000, n_constraints=5, sweep="constraints"),
+            B5Spec(d=20, k=2, n=10_000, n_constraints=8, sweep="constraints"),
+            B5Spec(d=20, k=2, n=10_000, n_constraints=10, sweep="constraints"),
+            B5Spec(d=10, k=3, n=10_000, n_constraints=1, sweep="card"),
             B5Spec(d=10, k=4, n=10_000, n_constraints=1, sweep="card"),
+            B5Spec(d=10, k=6, n=10_000, n_constraints=1, sweep="card"),
             B5Spec(d=10, k=8, n=10_000, n_constraints=1, sweep="card"),
+            B5Spec(d=10, k=12, n=10_000, n_constraints=1, sweep="card"),
+            B5Spec(d=10, k=16, n=10_000, n_constraints=1, sweep="card"),
             B5Spec(d=20, k=2, n=1_000, n_constraints=1, sweep="n"),
+            B5Spec(d=20, k=2, n=3_000, n_constraints=1, sweep="n"),
+            B5Spec(d=20, k=2, n=30_000, n_constraints=1, sweep="n"),
             B5Spec(d=20, k=2, n=100_000, n_constraints=1, sweep="n"),
         ]
     else:
@@ -216,10 +229,16 @@ def benchmark_admission_overhead(
     *,
     n_queries: int = 200,
     seed: int = 0,
+    repeats: int = 5,
+    warmup: int = 20,
 ) -> list[dict[str, Any]]:
     """Micro-benchmark MultiSepIndex.admits vs DSepIndex.admits across d and |C|."""
     if n_queries < 1:
         raise ValueError(f"n_queries must be >= 1, got {n_queries!r}.")
+    if repeats < 1:
+        raise ValueError(f"repeats must be >= 1, got {repeats!r}.")
+    if warmup < 0:
+        raise ValueError(f"warmup must be >= 0, got {warmup!r}.")
 
     rng = np.random.default_rng(int(seed))
     results: list[dict[str, Any]] = []
@@ -270,15 +289,25 @@ def benchmark_admission_overhead(
                     if committed_dag >= n_skeleton:
                         break
 
-            t0 = time.perf_counter()
-            for sc in scope_queries:
-                multi_sep.admits(sc)
-            sep_total_s = time.perf_counter() - t0
+            for w_idx in range(int(warmup)):
+                multi_sep.admits(scope_queries[w_idx % len(scope_queries)])
+                dsep.admits(dag_queries[w_idx % len(dag_queries)])
 
-            t1 = time.perf_counter()
-            for cand in dag_queries:
-                dsep.admits(cand)
-            dsep_total_s = time.perf_counter() - t1
+            sep_runs: list[float] = []
+            dsep_runs: list[float] = []
+            for _ in range(int(repeats)):
+                t0 = time.perf_counter()
+                for sc in scope_queries:
+                    multi_sep.admits(sc)
+                sep_runs.append(time.perf_counter() - t0)
+
+                t1 = time.perf_counter()
+                for cand in dag_queries:
+                    dsep.admits(cand)
+                dsep_runs.append(time.perf_counter() - t1)
+
+            sep_total_s = float(np.median(sep_runs))
+            dsep_total_s = float(np.median(dsep_runs))
 
             sep_us = (sep_total_s / float(n_queries)) * 1e6
             dsep_us = (dsep_total_s / float(n_queries)) * 1e6

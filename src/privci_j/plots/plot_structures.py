@@ -19,6 +19,9 @@ import networkx as nx
 import numpy as np
 
 from privci_j.plots.plot_crossover import _METHOD_LABELS
+from privci_j.plots.style import apply_pub_rc, pretty_dataset_label, save_fig as _save_fig
+
+apply_pub_rc()
 
 _LABELS: dict[str, str] = {
     **_METHOD_LABELS,
@@ -26,25 +29,6 @@ _LABELS: dict[str, str] = {
     "chow_liu": "ChowLiu",
     "privci_aim_planned": "PrivCI-AIM (planned)",
 }
-
-
-def _save_fig(
-    fig: plt.Figure,
-    out_dir: Path,
-    stem: str,
-    *,
-    extra_artists: Sequence[Any] | None = None,
-) -> tuple[Path, Path]:
-    out_dir.mkdir(parents=True, exist_ok=True)
-    pdf_path = out_dir / f"{stem}.pdf"
-    png_path = out_dir / f"{stem}.png"
-    save_kwargs: dict[str, Any] = {"bbox_inches": "tight", "pad_inches": 0.10}
-    if extra_artists:
-        save_kwargs["bbox_extra_artists"] = list(extra_artists)
-    fig.savefig(pdf_path, **save_kwargs)
-    fig.savefig(png_path, dpi=200, **save_kwargs)
-    plt.close(fig)
-    return pdf_path, png_path
 
 
 def _load_structures(structures_dir: Path) -> list[dict[str, Any]]:
@@ -141,8 +125,29 @@ def compute_dataset_layout(
         g.add_edge(u, v)
     if len(g.nodes) == 0:
         return {}
-    raw_pos = nx.spring_layout(g, seed=int(seed))
-    return {str(k): (float(xy[0]), float(xy[1])) for k, xy in raw_pos.items()}
+    k_opt = 1.6 / math.sqrt(max(1, len(g.nodes)))
+    raw_pos = nx.spring_layout(g, k=k_opt, iterations=120, seed=int(seed))
+    coords = {str(k): np.array([float(xy[0]), float(xy[1])], dtype=np.float64) for k, xy in raw_pos.items()}
+    # Deterministic minimum-distance repulsion pass so nodes and labels never collide
+    ordered_nodes = sorted(coords.keys())
+    min_dist = 0.28
+    for _ in range(25):
+        moved = False
+        for i in range(len(ordered_nodes)):
+            u = ordered_nodes[i]
+            for j in range(i + 1, len(ordered_nodes)):
+                v = ordered_nodes[j]
+                delta = coords[v] - coords[u]
+                dist = float(np.linalg.norm(delta))
+                if dist < min_dist:
+                    direction = np.array([1.0, 0.0]) if dist < 1e-9 else (delta / dist)
+                    shift = 0.5 * (min_dist - dist) * direction
+                    coords[u] -= shift
+                    coords[v] += shift
+                    moved = True
+        if not moved:
+            break
+    return {k: (float(v[0]), float(v[1])) for k, v in coords.items()}
 
 
 def _role_sets(payload: Mapping[str, Any]) -> tuple[set[str], set[str], set[str]]:
@@ -222,7 +227,7 @@ def _draw_panel(
             halo_colors.append("#e5e5e5")
 
     if halo_nodes:
-        nx.draw_networkx_nodes(
+        h_col = nx.draw_networkx_nodes(
             g,
             pos,
             ax=ax,
@@ -231,8 +236,10 @@ def _draw_panel(
             node_size=920,
             alpha=0.75,
         )
+        if h_col is not None:
+            h_col.set_zorder(1)
 
-    # Draw removed unconstrained edges dashed & light
+    # Draw removed unconstrained edges dashed & light (slightly curved to avoid node occlusion)
     if unc_edges and method not in ("mst", "aim", "chow_liu"):
         removed = sorted(unc_edges - edges)
         if removed:
@@ -244,10 +251,14 @@ def _draw_panel(
                 edge_color="#bbbbbb",
                 style="dashed",
                 width=1.1,
-                alpha=0.7,
+                alpha=0.72,
+                arrows=True,
+                arrowstyle="-",
+                connectionstyle="arc3,rad=0.10",
+                node_size=460,
             )
 
-    # Draw active edges scaled by real MI if provided
+    # Draw active edges scaled by real MI if provided (slightly curved to avoid node occlusion)
     active = sorted(edges)
     if active:
         if edge_mi:
@@ -263,6 +274,10 @@ def _draw_panel(
             edge_color="#333333",
             width=widths,
             alpha=0.88,
+            arrows=True,
+            arrowstyle="-",
+            connectionstyle="arc3,rad=0.10",
+            node_size=460,
         )
 
     node_colors = []
@@ -276,7 +291,7 @@ def _draw_panel(
         else:
             node_colors.append("#bab0ac")
 
-    nx.draw_networkx_nodes(
+    n_col = nx.draw_networkx_nodes(
         g,
         pos,
         ax=ax,
@@ -286,10 +301,22 @@ def _draw_panel(
         linewidths=1.0,
         node_size=460,
     )
-    nx.draw_networkx_labels(g, pos, ax=ax, font_size=7.0, font_weight="bold")
+    if n_col is not None:
+        n_col.set_zorder(4)
+    lbl_dict = nx.draw_networkx_labels(
+        g,
+        pos,
+        ax=ax,
+        font_size=7.0,
+        font_weight="bold",
+        bbox={"facecolor": "white", "alpha": 0.68, "edgecolor": "none", "pad": 0.6},
+    )
+    for txt in lbl_dict.values():
+        txt.set_zorder(5)
     n_rej = int(payload.get("n_rejected_total", 0))
     lbl = _LABELS.get(method, method)
     ax.set_title(f"{lbl}\n(|E|={len(edges)}, rej={n_rej})", fontsize=9.0)
+    ax.margins(x=0.22, y=0.18)
     ax.axis("off")
 
 
@@ -410,6 +437,12 @@ def plot_structure_panels(
                 edge_mi=edge_mi,
             )
 
+    has_isolated = any(
+        str(s_val).strip().lower() == "isolated"
+        for m_list, _ in rows_spec
+        for m in m_list
+        for s_val in (by_method[m].get("side") or {}).values()
+    )
     legend_handles = [
         Patch(facecolor="#e45756", edgecolor="#222222", label="X (protected)"),
         Patch(facecolor="#4c78a8", edgecolor="#222222", label="Y (outcome)"),
@@ -417,11 +450,17 @@ def plot_structure_panels(
         Patch(facecolor="#bab0ac", edgecolor="#222222", label="Free"),
         Patch(facecolor="#f8c8c8", edgecolor="#aaaaaa", label="Side L halo"),
         Patch(facecolor="#c8dcf4", edgecolor="#aaaaaa", label="Side R halo"),
-        Line2D([0], [0], color="#bbbbbb", linestyle="--", linewidth=1.3, label="Removed edge"),
     ]
+    if has_isolated:
+        legend_handles.append(
+            Patch(facecolor="#e5e5e5", edgecolor="#aaaaaa", label="Isolated halo")
+        )
+    legend_handles.append(
+        Line2D([0], [0], color="#bbbbbb", linestyle="--", linewidth=1.3, label="Removed edge")
+    )
     eps_lbl = f"{chosen_eps:g}" if chosen_eps is not None else "n/a"
     sup = fig.suptitle(
-        f"Structure Graphs: {dataset} (fold={chosen_fold}, eps={eps_lbl}, seed={seed})",
+        f"Structure Graphs: {pretty_dataset_label(dataset)} (fold={chosen_fold}, $\\varepsilon$={eps_lbl}, seed={seed})",
         fontsize=11.5,
         y=0.99,
     )

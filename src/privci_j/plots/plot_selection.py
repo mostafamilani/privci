@@ -11,10 +11,19 @@ from pathlib import Path
 from typing import Any, Sequence
 
 import matplotlib.pyplot as plt
+from matplotlib.patches import Patch
 import numpy as np
 import pandas as pd
 
 from privci_j.plots.plot_crossover import _METHOD_LABELS, _mean_ci95, _method_style
+from privci_j.plots.style import (
+    apply_clean_log_eps_ticks,
+    apply_pub_rc,
+    pretty_dataset_label,
+    save_fig as _save_fig,
+)
+
+apply_pub_rc()
 
 _LABELS: dict[str, str] = {
     **_METHOD_LABELS,
@@ -24,32 +33,13 @@ _LABELS: dict[str, str] = {
 }
 
 
-def _save_fig(
-    fig: plt.Figure,
-    out_dir: Path,
-    stem: str,
-    *,
-    extra_artists: Sequence[Any] | None = None,
-) -> tuple[Path, Path]:
-    out_dir.mkdir(parents=True, exist_ok=True)
-    pdf_path = out_dir / f"{stem}.pdf"
-    png_path = out_dir / f"{stem}.png"
-    save_kwargs: dict[str, Any] = {"bbox_inches": "tight", "pad_inches": 0.10}
-    if extra_artists:
-        save_kwargs["bbox_extra_artists"] = list(extra_artists)
-    fig.savefig(pdf_path, **save_kwargs)
-    fig.savefig(png_path, dpi=200, **save_kwargs)
-    plt.close(fig)
-    return pdf_path, png_path
-
-
 def plot_e8_mi_ratio_hist(
     mi_df: pd.DataFrame,
     *,
     out_dir: Path,
     datasets: Sequence[str] | None = None,
 ) -> list[Path]:
-    """Plot histograms of mi_sum(method) / mi_sum(ChowLiu-CI) across seeds and epsilons."""
+    """Plot dodged distribution of mi_sum(method) / mi_sum(ChowLiu-CI) across epsilon and seeds."""
     if mi_df.empty:
         return []
     work = mi_df.copy()
@@ -67,50 +57,79 @@ def plot_e8_mi_ratio_hist(
         n_cols = min(3, len(ds_list))
         n_rows = int(np.ceil(len(ds_list) / float(n_cols)))
         fig, axes = plt.subplots(
-            n_rows, n_cols, figsize=(4.8 * n_cols, 3.6 * n_rows), squeeze=False
+            n_rows, n_cols, figsize=(4.8 * n_cols, 3.8 * n_rows), squeeze=False
         )
         flat_axes = axes.ravel()
         legend_handles: dict[str, Any] = {}
+        rng_jitter = np.random.default_rng(0)
 
         for ax, ds in zip(flat_axes, ds_list):
             sub = bm_df[bm_df["dataset"].astype(str) == ds]
-            for method in ("privci_mst", "prefair_g"):
-                vals = sub[sub["method"].astype(str) == method]["mi_ratio_vs_cl_ci"].to_numpy(
-                    dtype=np.float64
-                )
-                if vals.size == 0:
-                    continue
+            eps_vals = sorted(pd.to_numeric(sub["eps"], errors="coerce").dropna().unique().tolist())
+            present_methods = [m for m in ("privci_mst", "prefair_g") if (sub["method"].astype(str) == m).any()]
+            x_centers = np.arange(len(eps_vals), dtype=np.float64)
+            width = 0.34 if len(present_methods) > 1 else 0.45
+
+            for m_idx, method in enumerate(present_methods):
+                offset = (m_idx - (len(present_methods) - 1) / 2.0) * (width + 0.04)
                 color, _, _ = _method_style(method)
                 lbl = _LABELS.get(method, method)
-                _, _, patches = ax.hist(
-                    vals,
-                    bins=min(15, max(5, vals.size // 2)),
-                    alpha=0.62,
-                    color=color,
-                    edgecolor="#222222",
-                    linewidth=0.7,
-                    label=lbl,
-                )
-                if patches:
-                    legend_handles.setdefault(lbl, patches[0])
+                positions, groups = [], []
+                for e_idx, ev in enumerate(eps_vals):
+                    vals = sub[
+                        (sub["method"].astype(str) == method)
+                        & np.isclose(pd.to_numeric(sub["eps"], errors="coerce"), float(ev), atol=1e-9)
+                    ]["mi_ratio_vs_cl_ci"].to_numpy(dtype=np.float64)
+                    vals = vals[np.isfinite(vals)]
+                    if vals.size > 0:
+                        pos = x_centers[e_idx] + offset
+                        positions.append(pos)
+                        groups.append(vals)
+                        jx = pos + rng_jitter.uniform(-width * 0.22, width * 0.22, size=vals.size)
+                        ax.scatter(jx, vals, s=16, color=color, alpha=0.65, zorder=4)
+                if groups:
+                    bp = ax.boxplot(
+                        groups,
+                        positions=positions,
+                        widths=width,
+                        patch_artist=True,
+                        showfliers=False,
+                        manage_ticks=False,
+                    )
+                    for patch in bp["boxes"]:
+                        patch.set_facecolor(color)
+                        patch.set_edgecolor("#222222")
+                        patch.set_alpha(0.55)
+                        patch.set_linewidth(0.8)
+                    for elem in ("medians", "whiskers", "caps"):
+                        for line in bp[elem]:
+                            line.set_color("#111111")
+                            line.set_linewidth(1.0)
+                    legend_handles.setdefault(
+                        lbl, Patch(facecolor=color, edgecolor="#222222", alpha=0.7, label=lbl)
+                    )
 
-            ref_line = ax.axvline(
+            ref_line = ax.axhline(
                 1.0,
                 color="#222222",
                 linestyle="--",
                 linewidth=1.2,
                 label="ChowLiu-CI (1.0)",
+                zorder=2,
             )
             legend_handles.setdefault("ChowLiu-CI (1.0)", ref_line)
-            ax.set_title(ds, fontsize=9.5)
-            ax.set_xlabel(r"$\mathrm{MI}_{\mathrm{sum}} / \mathrm{MI}_{\mathrm{sum}}(\mathrm{ChowLiu\text{-}CI})$", fontsize=8.5)
-            ax.set_ylabel("Count", fontsize=8.5)
-            ax.grid(True, linestyle="--", alpha=0.35)
+            ax.set_xticks(x_centers)
+            ax.set_xticklabels([f"{e:g}" for e in eps_vals], fontsize=8.5)
+            ax.set_xlim(-0.55, max(0.55, len(eps_vals) - 0.45))
+            ax.set_title(pretty_dataset_label(ds), fontsize=9.8)
+            ax.set_xlabel(r"Privacy budget $\varepsilon$", fontsize=8.8)
+            ax.set_ylabel(r"$\mathrm{MI}_{\mathrm{sum}} / \mathrm{MI}_{\mathrm{sum}}(\mathrm{ChowLiu\text{-}CI})$", fontsize=8.5)
+            ax.grid(True, axis="y", linestyle="--", alpha=0.35)
 
         for ax in flat_axes[len(ds_list):]:
             ax.axis("off")
 
-        sup = fig.suptitle(f"E8 Private Tree Selection Quality ({bm})", fontsize=11, y=0.99)
+        sup = fig.suptitle(f"Private Tree Selection Quality vs. ChowLiu-CI ({bm})", fontsize=11, y=0.99)
         extra: list[Any] = [sup]
         if legend_handles:
             leg = fig.legend(
@@ -218,7 +237,7 @@ def plot_e8_proxy_sides(
             ax.grid(True, axis="x", linestyle="--", alpha=0.35)
 
         handles, lbls = flat_axes[0].get_legend_handles_labels()
-        sup = fig.suptitle(f"E8 Where Proxies Go: {ds}", fontsize=11, y=0.99)
+        sup = fig.suptitle(f"Where Proxies Go: {pretty_dataset_label(ds)}", fontsize=11, y=0.99)
         leg = fig.legend(
             handles,
             lbls,
@@ -342,12 +361,23 @@ def plot_e8_planned_vs_incremental(
                 )
                 legend_handles.setdefault(lbl, h)
 
-            ax.set_xscale("log")
+            all_eps_ds = sorted(
+                {
+                    float(e)
+                    for e in m_sub["eps"].dropna().unique()
+                    if np.isfinite(float(e)) and float(e) > 0.0
+                }
+            )
+            apply_clean_log_eps_ticks(ax, all_eps_ds)
             ax.set_xlabel(r"Privacy budget $\varepsilon$", fontsize=9)
             ax.set_ylabel(ylabel, fontsize=8.5)
             ax.grid(True, linestyle="--", alpha=0.35)
 
-        sup = fig.suptitle(f"E8 Incremental vs Planned Side Assignment: {ds}", fontsize=11, y=0.99)
+        sup = fig.suptitle(
+            f"Incremental vs. Planned Side Assignment: {pretty_dataset_label(ds)}",
+            fontsize=11,
+            y=0.99,
+        )
         extra: list[Any] = [sup]
         if legend_handles:
             leg = fig.legend(

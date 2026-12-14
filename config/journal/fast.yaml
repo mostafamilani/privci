@@ -18,6 +18,7 @@ e2:
     - mst+decouple
     - aim
     - mst
+    - prefair_g
   eps: [0.5, 5.0]
   delta: 1.0e-9
   seeds: [0, 1, 2]
@@ -164,7 +165,7 @@ e5:
     degree: 3
     degree_by_dim:
       10: 2
-    rounds: 16
+    rounds: 48
     max_cells: 10000
     max_iters: 250
   mst:
@@ -214,7 +215,7 @@ e7:
     degree: 3
     degree_by_dim:
       10: 2
-    rounds: 24
+    rounds: 48
     max_cells: 10000
     max_iters: 250
   mst:

@@ -54,6 +54,7 @@ from privci_j.experiments.common import (
 from privci_j.ledger import PrivacyLedger, eps_delta_to_rho
 from privci_j.methods.aim import default_workload
 from privci_j.methods.base import FitResult
+from privci_j.methods.references import ChowLiu, ChowLiuCI
 from privci_j.metrics.constraint import evaluate_constraints
 from privci_j.metrics.fidelity import (
     build_opt_repair_reference,
@@ -115,6 +116,8 @@ def _evaluate_and_emit(
     git_commit: str,
     max_exact_cells: int = 1_000_000,
     track_memory: bool = True,
+    tvd_opt_target: ProbModel | pd.DataFrame | None = None,
+    cell_ref_mi_sums: tuple[float, float] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     dom: Domain = b4_data.domain
     primary = b4_data.spec.constraints[0]
@@ -152,11 +155,12 @@ def _evaluate_and_emit(
         str(k): tvd_k(b4_data.train.df, synth_df, dom, k, seed=seed)
         for k in range(1, max_k + 1)
     }
+    opt_target = tvd_opt_target if tvd_opt_target is not None else synth_df
     tvd_opt_vals = {
-        str(k): tvd_to_opt(opt_ref, synth_df, dom, k, seed=seed)
+        str(k): tvd_to_opt(opt_ref, opt_target, dom, k, seed=seed)
         for k in range(1, max_k + 1)
     }
-    tvd_opt_vals["workload"] = workload_error(opt_ref, synth_df, dom, workload)
+    tvd_opt_vals["workload"] = workload_error(opt_ref, opt_target, dom, workload)
     w_err = workload_error(b4_data.train.df, synth_df, dom, workload)
 
     kl_true_val: float | None = None
@@ -225,6 +229,9 @@ def _evaluate_and_emit(
         _add("jaccard_vs_unconstrained", "all", float(struct_summary["jaccard_vs_unconstrained"]))
     if compute_mi_sum and "mi_sum" in struct_summary:
         _add("mi_sum", "all", float(struct_summary["mi_sum"]))
+        if cell_ref_mi_sums is not None:
+            _add("ref_cl_ci_mi_sum", "all", float(cell_ref_mi_sums[0]))
+            _add("ref_cl_mi_sum", "all", float(cell_ref_mi_sums[1]))
     if "colliders" in structure:
         _add("n_colliders", "all", float(len(structure.get("colliders") or ())))
         _add("n_proxy_colliders", "all", float(len(structure.get("proxy_colliders") or ())))
@@ -369,6 +376,20 @@ def run_e2_cell(
     all_rows: list[dict[str, Any]] = []
     all_payloads: list[tuple[Path, dict[str, Any]]] = []
 
+    need_tree_refs = any(
+        _base_family(m) in ("mst", "prefair", "privcir")
+        and not (m.endswith("+repair") or m.endswith("+decouple"))
+        for m in uncached
+    )
+    cell_ref_mi_sums: tuple[float, float] | None = None
+    if need_tree_refs:
+        cl_ci_ref = ChowLiuCI().fit(b4_data.train, dom, [primary], rho=0.0, seed=0)
+        cl_unc_ref = ChowLiu().fit(b4_data.train, dom, [], rho=0.0, seed=0)
+        cell_ref_mi_sums = (
+            float(cl_ci_ref.structure["mi_sum"]),
+            float(cl_unc_ref.structure["mi_sum"]),
+        )
+
     # Cache unconstrained base fits & single sample draw per family ("aim", "mst", "privbayes")
     base_cache: dict[str, tuple[FitResult, pd.DataFrame, float, float]] = {}
     unc_structures: dict[str, Mapping[str, Any]] = {}
@@ -441,6 +462,8 @@ def run_e2_cell(
                 git_commit=git_commit,
                 max_exact_cells=max_exact_cells,
                 track_memory=track_memory,
+                tvd_opt_target=base_res.model if base_res.model is not None else base_synth_df,
+                cell_ref_mi_sums=cell_ref_mi_sums,
             )
             all_rows.extend(rows)
             all_payloads.append((structures_dir / f"{rid}.json", payload))
@@ -508,6 +531,8 @@ def run_e2_cell(
                 git_commit=git_commit,
                 max_exact_cells=max_exact_cells,
                 track_memory=track_memory,
+                tvd_opt_target=rep_model if rep_model is not None else rep_df,
+                cell_ref_mi_sums=cell_ref_mi_sums,
             )
             all_rows.extend(rows)
             all_payloads.append((structures_dir / f"{rid}.json", payload))
@@ -548,6 +573,22 @@ def run_e2_cell(
             dec_ledger = _copy_ledger_with_post(base_res.ledger, "post_decouple")
             dec_logs = [{"cycle": 1, "constraint": primary.name, "method": "decouple", "n_rows": len(dec_df)}]
 
+            n_eval_dec = max(n_train, 25_000)
+            if n_train >= n_eval_dec:
+                dec_eval_target = dec_df
+            else:
+                eval_rng = np.random.default_rng(
+                    np.random.SeedSequence([int(seed), 0x4556414C])
+                )
+                eval_raw = base_res.sample(n_eval_dec)
+                dec_eval_target = simple_decouple_table(
+                    eval_raw,
+                    primary,
+                    side=decouple_side if decouple_side else None,
+                    domain=dom,
+                    rng=eval_rng,
+                )
+
             rows, payload = _evaluate_and_emit(
                 b4_data=b4_data,
                 method=m,
@@ -572,6 +613,8 @@ def run_e2_cell(
                 git_commit=git_commit,
                 max_exact_cells=max_exact_cells,
                 track_memory=track_memory,
+                tvd_opt_target=dec_eval_target,
+                cell_ref_mi_sums=cell_ref_mi_sums,
             )
             all_rows.extend(rows)
             all_payloads.append((structures_dir / f"{rid}.json", payload))
@@ -621,6 +664,8 @@ def run_e2_cell(
             git_commit=git_commit,
             max_exact_cells=max_exact_cells,
             track_memory=track_memory,
+            tvd_opt_target=res.model if res.model is not None else synth_df,
+            cell_ref_mi_sums=cell_ref_mi_sums,
         )
         all_rows.extend(rows)
         all_payloads.append((structures_dir / f"{rid}.json", payload))

@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 import matplotlib.pyplot as plt
+from matplotlib.lines import Line2D
 from matplotlib.patches import Patch
 import networkx as nx
 
@@ -21,9 +22,11 @@ from privci_j.plots.plot_structures import (
     _edges_from_payload,
     _load_structures,
     _role_sets,
-    _save_fig,
     compute_dataset_layout,
 )
+from privci_j.plots.style import apply_pub_rc, pretty_dataset_label, save_fig as _save_fig
+
+apply_pub_rc()
 
 _LABELS: dict[str, str] = {
     **_METHOD_LABELS,
@@ -126,16 +129,30 @@ def plot_consensus_graph(
     for r_idx, eps_val in enumerate(target_eps):
         for c_idx, method in enumerate(target_methods):
             ax = axes[r_idx, c_idx]
-            runs = [
+            raw_runs = [
                 p
                 for p in ds_fold
                 if str(p.get("method", "")).lower() == method
                 and p.get("eps") is not None
                 and math.isclose(float(p["eps"]), float(eps_val), abs_tol=1e-9)
             ]
-            if not runs:
+            if not raw_runs:
                 ax.axis("off")
                 continue
+
+            # Never pool multiple experiments or multiple n_train values together
+            exp_priority = {"e3": 0, "e2": 1, "e8": 2}
+            avail_exps = {str(p.get("experiment", "")).lower() for p in raw_runs}
+            chosen_exp = min(avail_exps, key=lambda e: (exp_priority.get(e, 9), e))
+            runs = [p for p in raw_runs if str(p.get("experiment", "")).lower() == chosen_exp]
+            n_trains = [int(p["n_train"]) for p in runs if p.get("n_train") is not None]
+            if len(set(n_trains)) > 1:
+                max_nt = max(n_trains)
+                runs = [p for p in runs if p.get("n_train") is not None and int(p["n_train"]) == max_nt]
+            by_seed: dict[int, Mapping[str, Any]] = {}
+            for p in runs:
+                by_seed.setdefault(int(p.get("seed", 0) or 0), p)
+            runs = [by_seed[s] for s in sorted(by_seed)]
 
             edge_counts: dict[tuple[str, str], int] = {}
             for p in runs:
@@ -157,22 +174,28 @@ def plot_consensus_graph(
                     edge_color="#222222",
                     alpha=0.15 + 0.85 * freq,
                     width=0.7 + 2.6 * freq,
+                    arrows=True,
+                    arrowstyle="-",
+                    connectionstyle="arc3,rad=0.08",
+                    node_size=420,
                 )
 
-            edge_labels = {
-                e: f"{float(cnt)/float(n_runs):.2f}"
-                for e, cnt in edge_counts.items()
-                if float(cnt) / float(n_runs) >= 0.25
-            }
-            if edge_labels:
-                nx.draw_networkx_edge_labels(
-                    g,
-                    pos,
-                    edge_labels=edge_labels,
-                    ax=ax,
-                    font_size=6.2,
-                    bbox={"alpha": 0.55, "facecolor": "white", "edgecolor": "none", "pad": 0.3},
-                )
+            # Omit numeric edge labels on dense graphs (e.g. AIM) where opacity/width already shows frequency
+            if len(edge_counts) <= len(attrs) + 2:
+                edge_labels = {
+                    e: f"{float(cnt)/float(n_runs):.2f}"
+                    for e, cnt in edge_counts.items()
+                    if float(cnt) / float(n_runs) >= 0.25
+                }
+                if edge_labels:
+                    nx.draw_networkx_edge_labels(
+                        g,
+                        pos,
+                        edge_labels=edge_labels,
+                        ax=ax,
+                        font_size=6.2,
+                        bbox={"alpha": 0.65, "facecolor": "white", "edgecolor": "none", "pad": 0.3},
+                    )
 
             node_colors = []
             for a in attrs:
@@ -185,7 +208,7 @@ def plot_consensus_graph(
                 else:
                     node_colors.append("#bab0ac")
 
-            nx.draw_networkx_nodes(
+            n_col = nx.draw_networkx_nodes(
                 g,
                 pos,
                 ax=ax,
@@ -195,9 +218,21 @@ def plot_consensus_graph(
                 linewidths=0.9,
                 node_size=420,
             )
-            nx.draw_networkx_labels(g, pos, ax=ax, font_size=6.8, font_weight="bold")
+            if n_col is not None:
+                n_col.set_zorder(4)
+            lbl_dict = nx.draw_networkx_labels(
+                g,
+                pos,
+                ax=ax,
+                font_size=6.8,
+                font_weight="bold",
+                bbox={"facecolor": "white", "alpha": 0.65, "edgecolor": "none", "pad": 0.5},
+            )
+            for txt in lbl_dict.values():
+                txt.set_zorder(5)
             lbl = _LABELS.get(method, method)
-            ax.set_title(f"{lbl}\n(eps={eps_val:g}, seeds={n_runs})", fontsize=8.8)
+            ax.set_title(f"{lbl}\n($\\varepsilon$={eps_val:g}, seeds={n_runs})", fontsize=8.8)
+            ax.margins(x=0.22, y=0.18)
             ax.axis("off")
 
     legend_handles = [
@@ -205,9 +240,12 @@ def plot_consensus_graph(
         Patch(facecolor="#4c78a8", edgecolor="#222222", label="Y (outcome)"),
         Patch(facecolor="#54a24b", edgecolor="#222222", label="Z (admissible)"),
         Patch(facecolor="#bab0ac", edgecolor="#222222", label="Free"),
+        Line2D([0], [0], color="#222222", alpha=0.36, linewidth=1.35, label="25% seeds"),
+        Line2D([0], [0], color="#222222", alpha=0.58, linewidth=2.00, label="50% seeds"),
+        Line2D([0], [0], color="#222222", alpha=1.00, linewidth=3.30, label="100% seeds"),
     ]
     sup = fig.suptitle(
-        f"Consensus Structure Graphs: {dataset} (fold={chosen_fold})",
+        f"Consensus Structure Graphs: {pretty_dataset_label(dataset)} (fold={chosen_fold})",
         fontsize=11.5,
         y=0.99,
     )
@@ -215,8 +253,8 @@ def plot_consensus_graph(
         handles=legend_handles,
         loc="lower center",
         bbox_to_anchor=(0.5, 0.0),
-        ncol=4,
-        fontsize=8.5,
+        ncol=min(7, len(legend_handles)),
+        fontsize=8.0,
         frameon=True,
     )
     fig.tight_layout(rect=(0.0, 0.07, 1.0, 0.94))

@@ -8,16 +8,21 @@ matplotlib.use("Agg")
 
 import argparse
 import json
+import math
 from pathlib import Path
 import re
 from typing import Any, Mapping, Sequence
 
 import matplotlib.pyplot as plt
+from matplotlib.ticker import NullFormatter
 import numpy as np
 import pandas as pd
 
 from privci_j.benchmarks.data_quality import B3_CORRUPTIONS, classify_severity
 from privci_j.plots.plot_crossover import _METHOD_LABELS, _mean_ci95, _method_style
+from privci_j.plots.style import apply_pub_rc, pretty_dataset_label, save_fig as _save_fig
+
+apply_pub_rc()
 
 _DATASET_RE = re.compile(
     r"^(?P<source>[a-z0-9_-]+)_(?P<corr>label_leakage|default_imputation|selection_bias)_q(?P<qtok>[0-9p]+)$"
@@ -159,12 +164,16 @@ def _plot_faceted_vs_eps(
     if not corrs or not sevs:
         return []
 
+    horizontal_1row = len(sevs) == 1 and len(corrs) > 1
+    n_rows = 1 if horizontal_1row else len(corrs)
+    n_cols = len(corrs) if horizontal_1row else len(sevs)
     fig, axes = plt.subplots(
-        len(corrs),
-        len(sevs),
-        figsize=(4.4 * len(sevs) + 0.8, 3.2 * len(corrs) + 0.9),
+        n_rows,
+        n_cols,
+        figsize=(4.4 * n_cols + 0.6, 3.6 * n_rows + 0.8),
         squeeze=False,
         sharex=True,
+        sharey=horizontal_1row,
     )
 
     priv_methods = _ordered_methods(
@@ -178,7 +187,7 @@ def _plot_faceted_vs_eps(
 
     for r_idx, corr in enumerate(corrs):
         for c_idx, sev in enumerate(sevs):
-            ax = axes[r_idx, c_idx]
+            ax = axes[0, r_idx] if horizontal_1row else axes[r_idx, c_idx]
             cell = sub[(sub["corruption"] == corr) & (sub["severity"] == sev)]
             if cell.empty:
                 ax.axis("off")
@@ -191,35 +200,36 @@ def _plot_faceted_vs_eps(
                 if m_df.empty:
                     continue
                 eps_vals = sorted(m_df["eps"].astype(float).unique())
-                means, cis = [], []
+                means, lows, highs = [], [], []
+                y_floor = 1e-12 if use_log_y else 0.0
                 for ev in eps_vals:
                     vals = m_df[m_df["eps"].astype(float) == ev]["value"].to_numpy(dtype=np.float64)
                     if use_log_y:
                         vals = np.clip(vals, 1e-12, None)
                     mu, ci = _mean_ci95(vals)
-                    means.append(mu)
-                    cis.append(ci)
+                    means.append(max(y_floor, mu) if use_log_y else mu)
+                    lows.append(max(y_floor, mu - ci))
+                    highs.append(max(y_floor, mu + ci) if use_log_y else (mu + ci))
                 color, ls, marker = _method_style(method)
                 lbl = _METHOD_LABELS.get(method, method)
+                x_arr = np.asarray(eps_vals, dtype=np.float64)
                 means_arr = np.asarray(means, dtype=np.float64)
-                cis_arr = np.asarray(cis, dtype=np.float64)
-                if use_log_y:
-                    low_err = np.minimum(np.maximum(means_arr - 1e-12, 0.0), cis_arr)
-                else:
-                    low_err = np.minimum(np.maximum(means_arr, 0.0), cis_arr)
-                line = ax.errorbar(
-                    eps_vals,
+                low_arr = np.asarray(lows, dtype=np.float64)
+                high_arr = np.asarray(highs, dtype=np.float64)
+                line, = ax.plot(
+                    x_arr,
                     means_arr,
-                    yerr=np.vstack([low_err, cis_arr]),
                     color=color,
                     linestyle=ls,
                     marker=marker,
                     markersize=4.5,
-                    linewidth=1.5,
-                    capsize=2.5,
+                    linewidth=1.7,
                     alpha=0.92,
                     label=lbl,
+                    zorder=3,
                 )
+                if np.any(high_arr > low_arr):
+                    ax.fill_between(x_arr, low_arr, high_arr, color=color, alpha=0.08, zorder=2)
                 legend_handles.setdefault(lbl, line)
 
             if show_clean_ref:
@@ -247,7 +257,7 @@ def _plot_faceted_vs_eps(
                         ref_val,
                         color="#333333",
                         linestyle="--",
-                        linewidth=1.1,
+                        linewidth=1.2,
                         label="Corrupt Real",
                     )
                     legend_handles.setdefault("Corrupt Real", h)
@@ -271,16 +281,28 @@ def _plot_faceted_vs_eps(
                     legend_handles.setdefault("CMI Floor", h)
 
             ax.set_xscale("log")
+            priv_cell = cell[cell["method"].astype(str).isin(priv_methods)]
+            all_eps = sorted(
+                {
+                    float(e)
+                    for e in priv_cell["eps"].dropna().unique()
+                    if math.isfinite(float(e)) and float(e) > 0.0
+                }
+            )
+            if all_eps:
+                ax.set_xticks(all_eps)
+                ax.set_xticklabels([f"{e:g}" for e in all_eps])
+            ax.xaxis.set_minor_formatter(NullFormatter())
             if use_log_y:
                 ax.set_yscale("log")
             ax.grid(True, linestyle="--", alpha=0.35)
             ax.set_title(f"{_CORR_LABELS.get(corr, corr)} ({sev}, q={q_val:g})", fontsize=9.5)
-            if r_idx == len(corrs) - 1:
+            if horizontal_1row or r_idx == len(corrs) - 1:
                 ax.set_xlabel(r"Privacy budget $\varepsilon$", fontsize=9)
-            if c_idx == 0:
+            if (horizontal_1row and r_idx == 0) or (not horizontal_1row and c_idx == 0):
                 ax.set_ylabel(ylabel, fontsize=9)
 
-    sup = fig.suptitle(f"{title}: {source_dataset}", fontsize=11.5, y=0.99)
+    sup = fig.suptitle(f"{title}: {pretty_dataset_label(source_dataset)}", fontsize=11.5, y=0.99)
     extra: list[Any] = [sup]
     if legend_handles:
         leg = fig.legend(
@@ -294,7 +316,8 @@ def _plot_faceted_vs_eps(
         )
         extra.append(leg)
 
-    fig.tight_layout(rect=(0.0, 0.11, 1.0, 0.94))
+    rect_bottom = 0.17 if horizontal_1row else 0.11
+    fig.tight_layout(rect=(0.0, rect_bottom, 1.0, 0.93))
     return list(_save_fig(fig, out_dir, stem, extra_artists=extra))
 
 
@@ -305,7 +328,7 @@ def plot_e7_tvd_to_clean(
     meta_by_dataset: Mapping[str, Mapping[str, Any]] | None = None,
     datasets: Sequence[str] | None = None,
 ) -> list[Path]:
-    """Plot 2-way TVD to clean train vs epsilon across B3 corruptions and severities."""
+    """Plot 2-way and target-pair TVD to clean train vs epsilon across B3 corruptions."""
     work = _attach_meta(df, meta_by_dataset=meta_by_dataset, datasets=datasets)
     outputs: list[Path] = []
     for src in sorted(work["source_dataset"].unique().tolist()):
@@ -316,7 +339,7 @@ def plot_e7_tvd_to_clean(
                 metric="tvd_to_clean",
                 metric_key="2",
                 ylabel="2-way TVD to Clean (lower better)",
-                title="E7 Data Quality — 2-way TVD to Clean",
+                title="Data Quality Repair — Global 2-way TVD to Clean",
                 stem=f"e7_{src}_tvd_to_clean",
                 out_dir=out_dir,
                 use_log_y=False,
@@ -324,6 +347,22 @@ def plot_e7_tvd_to_clean(
                 show_corrupt_ref=True,
             )
         )
+        if not work[(work["source_dataset"] == src) & (work["metric"] == "tvd_to_clean") & (work["metric_key"] == "target_pair")].empty:
+            outputs.extend(
+                _plot_faceted_vs_eps(
+                    work,
+                    source_dataset=src,
+                    metric="tvd_to_clean",
+                    metric_key="target_pair",
+                    ylabel="Target-Pair (A, B) TVD to Clean (lower better)",
+                    title="Data Quality Repair — Spurious Pair (A, B) TVD to Clean",
+                    stem=f"e7_{src}_target_pair_tvd",
+                    out_dir=out_dir,
+                    use_log_y=False,
+                    show_clean_ref=False,
+                    show_corrupt_ref=True,
+                )
+            )
     return outputs
 
 
@@ -338,6 +377,7 @@ def plot_e7_downstream_auc(
     """Plot clean-test downstream AUC vs epsilon across B3 corruptions and severities."""
     work = _attach_meta(df, meta_by_dataset=meta_by_dataset, datasets=datasets)
     clf_key = str(classifier).strip().lower()
+    clf_disp = "LogReg" if clf_key == "lr" else "XGBoost" if clf_key == "xgb" else clf_key.upper()
     outputs: list[Path] = []
     for src in sorted(work["source_dataset"].unique().tolist()):
         outputs.extend(
@@ -346,8 +386,8 @@ def plot_e7_downstream_auc(
                 source_dataset=src,
                 metric="auc",
                 metric_key=clf_key,
-                ylabel=f"Clean-Test AUC ({clf_key.upper()}, higher better)",
-                title=f"E7 Data Quality — Clean-Test AUC ({clf_key.upper()})",
+                ylabel=f"Clean-Test AUC ({clf_disp}, higher better)",
+                title=f"Data Quality Repair — Clean-Test AUC ({clf_disp})",
                 stem=f"e7_{src}_auc_{clf_key}",
                 out_dir=out_dir,
                 use_log_y=False,
@@ -376,7 +416,7 @@ def plot_e7_cmi_vs_eps(
                 metric="table_cmi",
                 metric_key="dq_clean",
                 ylabel="Table CMI (nats, lower better)",
-                title="E7 Data Quality — Spurious Dependence Removal",
+                title="Data Quality Repair — Spurious Dependence Removal",
                 stem=f"e7_{src}_table_cmi",
                 out_dir=out_dir,
                 use_log_y=True,

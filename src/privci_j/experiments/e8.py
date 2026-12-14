@@ -117,40 +117,36 @@ def collect_e8_mi_ratios(
     benchmarks: Sequence[str] = ("B1", "B4"),
     n_frac: float = 1.0,
 ) -> pd.DataFrame:
-    """Join tree mi_sum from e2.csv / e3.csv against ChowLiu-CI and ChowLiu from e1.csv."""
+    """Join tree mi_sum from e2.csv / e3.csv against exact per-cell or E1 ChowLiu-CI / ChowLiu."""
     res_dir = Path(results_dir)
-    e1_path = res_dir / "e1.csv"
-    if not e1_path.is_file():
-        return pd.DataFrame(columns=list(MI_RATIO_COLUMNS))
-
-    e1_df = pd.read_csv(e1_path, encoding="utf-8")
-    if e1_df.empty:
-        return pd.DataFrame(columns=list(MI_RATIO_COLUMNS))
-
-    e1_mi = e1_df[e1_df["metric"].astype(str) == "mi_sum"].copy()
-    e1_mi["value"] = pd.to_numeric(e1_mi["value"], errors="coerce")
-    e1_mi["fold"] = pd.to_numeric(e1_mi["fold"], errors="coerce").astype("Int64")
-    if "n_train" in e1_mi.columns:
-        e1_mi["n_train"] = pd.to_numeric(e1_mi["n_train"], errors="coerce").astype("Int64")
-    else:
-        e1_mi["n_train"] = pd.Series([0] * len(e1_mi), dtype="Int64")
-    e1_mi = e1_mi[np.isfinite(e1_mi["value"]) & (e1_mi["value"] > 0.0)]
-    if e1_mi.empty:
-        return pd.DataFrame(columns=list(MI_RATIO_COLUMNS))
-
     join_keys = ["benchmark", "dataset", "fold", "n_train"]
-    cl_ci = e1_mi[e1_mi["method"].astype(str) == "chow_liu_ci"][
-        join_keys + ["value"]
-    ].rename(columns={"value": "chow_liu_ci_mi_sum"})
-    cl_unc = e1_mi[e1_mi["method"].astype(str) == "chow_liu"][
-        join_keys + ["value"]
-    ].rename(columns={"value": "chow_liu_mi_sum"})
-    refs = cl_ci.merge(cl_unc, on=join_keys, how="inner")
-    if refs.empty:
-        return pd.DataFrame(columns=list(MI_RATIO_COLUMNS))
+    refs = pd.DataFrame(columns=join_keys + ["chow_liu_ci_mi_sum", "chow_liu_mi_sum"])
+
+    e1_path = res_dir / "e1.csv"
+    if e1_path.is_file():
+        e1_df = pd.read_csv(e1_path, encoding="utf-8")
+        if not e1_df.empty:
+            e1_mi = e1_df[e1_df["metric"].astype(str) == "mi_sum"].copy()
+            e1_mi["value"] = pd.to_numeric(e1_mi["value"], errors="coerce")
+            e1_mi["fold"] = pd.to_numeric(e1_mi["fold"], errors="coerce").astype("Int64")
+            if "n_train" in e1_mi.columns:
+                e1_mi["n_train"] = pd.to_numeric(e1_mi["n_train"], errors="coerce").astype("Int64")
+            else:
+                e1_mi["n_train"] = pd.Series([0] * len(e1_mi), dtype="Int64")
+            e1_mi = e1_mi[np.isfinite(e1_mi["value"]) & (e1_mi["value"] > 0.0)]
+            if not e1_mi.empty:
+                cl_ci = e1_mi[e1_mi["method"].astype(str) == "chow_liu_ci"][
+                    join_keys + ["value"]
+                ].rename(columns={"value": "chow_liu_ci_mi_sum"})
+                cl_unc = e1_mi[e1_mi["method"].astype(str) == "chow_liu"][
+                    join_keys + ["value"]
+                ].rename(columns={"value": "chow_liu_mi_sum"})
+                refs = cl_ci.merge(cl_unc, on=join_keys, how="inner")
 
     wanted_bms = {str(b).strip().upper() for b in benchmarks}
     src_frames: list[pd.DataFrame] = []
+    ref_ci_frames: list[pd.DataFrame] = []
+    ref_unc_frames: list[pd.DataFrame] = []
     for bm, csv_name in (("B1", "e3.csv"), ("B4", "e2.csv")):
         if bm not in wanted_bms:
             continue
@@ -160,11 +156,23 @@ def collect_e8_mi_ratios(
         df = pd.read_csv(p, encoding="utf-8")
         if df.empty:
             continue
-        df = df[df["metric"].astype(str) == "mi_sum"].copy()
         df["n_frac"] = pd.to_numeric(df["n_frac"], errors="coerce")
         df = df[np.isclose(df["n_frac"], float(n_frac), atol=1e-9)]
-        if not df.empty:
-            src_frames.append(df)
+        if df.empty:
+            continue
+        mi_part = df[df["metric"].astype(str) == "mi_sum"].copy()
+        if not mi_part.empty:
+            src_frames.append(mi_part)
+        r_ci = df[df["metric"].astype(str) == "ref_cl_ci_mi_sum"][["run_id", "value"]].rename(
+            columns={"value": "cell_cl_ci_mi_sum"}
+        )
+        r_unc = df[df["metric"].astype(str) == "ref_cl_mi_sum"][["run_id", "value"]].rename(
+            columns={"value": "cell_cl_mi_sum"}
+        )
+        if not r_ci.empty:
+            ref_ci_frames.append(r_ci)
+        if not r_unc.empty:
+            ref_unc_frames.append(r_unc)
 
     if not src_frames:
         return pd.DataFrame(columns=list(MI_RATIO_COLUMNS))
@@ -185,7 +193,33 @@ def collect_e8_mi_ratios(
         comb["n_train"] = pd.Series([0] * len(comb), dtype="Int64")
     comb = comb[np.isfinite(comb["value"]) & np.isfinite(comb["eps"])]
 
-    merged = comb.merge(refs, on=join_keys, how="inner")
+    if not refs.empty:
+        merged = comb.merge(refs, on=join_keys, how="left")
+    else:
+        merged = comb.copy()
+        merged["chow_liu_ci_mi_sum"] = np.nan
+        merged["chow_liu_mi_sum"] = np.nan
+
+    if ref_ci_frames:
+        r_ci_df = pd.concat(ref_ci_frames, ignore_index=True).drop_duplicates(subset=["run_id"], keep="last")
+        merged = merged.merge(r_ci_df, on="run_id", how="left")
+        merged["cell_cl_ci_mi_sum"] = pd.to_numeric(merged["cell_cl_ci_mi_sum"], errors="coerce")
+        valid_cell_ci = np.isfinite(merged["cell_cl_ci_mi_sum"]) & (merged["cell_cl_ci_mi_sum"] > 0.0)
+        merged.loc[valid_cell_ci, "chow_liu_ci_mi_sum"] = merged.loc[valid_cell_ci, "cell_cl_ci_mi_sum"]
+
+    if ref_unc_frames:
+        r_unc_df = pd.concat(ref_unc_frames, ignore_index=True).drop_duplicates(subset=["run_id"], keep="last")
+        merged = merged.merge(r_unc_df, on="run_id", how="left")
+        merged["cell_cl_mi_sum"] = pd.to_numeric(merged["cell_cl_mi_sum"], errors="coerce")
+        valid_cell_unc = np.isfinite(merged["cell_cl_mi_sum"]) & (merged["cell_cl_mi_sum"] > 0.0)
+        merged.loc[valid_cell_unc, "chow_liu_mi_sum"] = merged.loc[valid_cell_unc, "cell_cl_mi_sum"]
+
+    merged = merged[
+        np.isfinite(pd.to_numeric(merged["chow_liu_ci_mi_sum"], errors="coerce"))
+        & (pd.to_numeric(merged["chow_liu_ci_mi_sum"], errors="coerce") > 0.0)
+        & np.isfinite(pd.to_numeric(merged["chow_liu_mi_sum"], errors="coerce"))
+        & (pd.to_numeric(merged["chow_liu_mi_sum"], errors="coerce") > 0.0)
+    ].copy()
     if merged.empty:
         return pd.DataFrame(columns=list(MI_RATIO_COLUMNS))
 

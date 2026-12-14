@@ -13,11 +13,15 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 import matplotlib.pyplot as plt
+from matplotlib.lines import Line2D
 from matplotlib.patches import Patch
 import networkx as nx
 import numpy as np
 
 from privci_j.plots.plot_crossover import _METHOD_LABELS
+from privci_j.plots.style import apply_pub_rc, pretty_dataset_label, save_fig as _save_fig
+
+apply_pub_rc()
 
 
 def _load_structures(structures_dir: Path) -> list[dict[str, Any]]:
@@ -30,27 +34,8 @@ def _load_structures(structures_dir: Path) -> list[dict[str, Any]]:
     return out
 
 
-def _save_fig(
-    fig: plt.Figure,
-    out_dir: Path,
-    stem: str,
-    *,
-    extra_artists: Sequence[Any] | None = None,
-) -> tuple[Path, Path]:
-    out_dir.mkdir(parents=True, exist_ok=True)
-    pdf_path = out_dir / f"{stem}.pdf"
-    png_path = out_dir / f"{stem}.png"
-    save_kwargs: dict[str, Any] = {"bbox_inches": "tight", "pad_inches": 0.10}
-    if extra_artists:
-        save_kwargs["bbox_extra_artists"] = list(extra_artists)
-    fig.savefig(pdf_path, **save_kwargs)
-    fig.savefig(png_path, dpi=200, **save_kwargs)
-    plt.close(fig)
-    return pdf_path, png_path
-
-
 def _topological_layout(attrs: Sequence[str], dag_order: Sequence[str] | None, dag_parents: Mapping[str, Sequence[str]]) -> dict[str, tuple[float, float]]:
-    """Compute a deterministic layered hierarchical DAG layout without external binaries."""
+    """Compute a deterministic barycenter-sorted layered hierarchical DAG layout."""
     order = list(dag_order) if dag_order else list(attrs)
     layers: dict[str, int] = {}
     for v in order:
@@ -63,11 +48,21 @@ def _topological_layout(attrs: Sequence[str], dag_order: Sequence[str] | None, d
 
     max_layer = max(by_layer.keys(), default=0)
     pos: dict[str, tuple[float, float]] = {}
-    for layer_idx, nodes in by_layer.items():
+    x_step = 2.0
+    y_step = 1.7
+    for layer_idx in sorted(by_layer.keys()):
+        nodes = by_layer[layer_idx]
+        if layer_idx > 0:
+            def _bary(node: str) -> tuple[float, str]:
+                pa = [p for p in dag_parents.get(node, ()) if p in pos]
+                if not pa:
+                    return (0.0, node)
+                return (float(np.mean([pos[p][0] for p in pa])), node)
+            nodes = sorted(nodes, key=_bary)
         n_nodes = len(nodes)
-        y_val = float(max_layer - layer_idx)
+        y_val = float(max_layer - layer_idx) * y_step
         for j, node in enumerate(nodes):
-            x_val = (float(j) - float(n_nodes - 1) / 2.0) * 1.4
+            x_val = (float(j) - float(n_nodes - 1) / 2.0) * x_step
             pos[node] = (x_val, y_val)
     return pos
 
@@ -155,24 +150,33 @@ def plot_dag_comparison(
         return None
 
     fig, axes = plt.subplots(
-        1, len(panels), figsize=(max(5.2, 4.8 * len(panels)), 4.6)
+        1, len(panels), figsize=(max(5.6, 5.2 * len(panels)), 4.9)
     )
     axes_arr = list(np.atleast_1d(axes).ravel()) if "np" in globals() else (
         [axes] if len(panels) == 1 else list(axes)
     )
 
+    any_colliders = False
     for ax, payload in zip(axes_arr, panels):
         method = str(payload["method"]).lower()
         dag_parents = payload["dag_parents"]
         attrs = list((payload.get("domain") or {}).keys()) or list(dag_parents.keys())
         x_set, y_set, z_set = _role_sets(payload)
         proxy_colliders = set(payload.get("proxy_colliders") or ())
+        if proxy_colliders:
+            any_colliders = True
 
         g = nx.DiGraph()
         g.add_nodes_from(attrs)
+        normal_edges: list[tuple[str, str]] = []
+        collider_edges: list[tuple[str, str]] = []
         for child, pa in dag_parents.items():
             for parent in pa:
                 g.add_edge(parent, child)
+                if child in proxy_colliders:
+                    collider_edges.append((parent, child))
+                else:
+                    normal_edges.append((parent, child))
 
         pos = _topological_layout(attrs, payload.get("dag_order"), dag_parents)
         node_colors = []
@@ -195,47 +199,84 @@ def plot_dag_comparison(
                 edge_colors.append("#222222")
                 linewidths.append(1.0)
 
-        nx.draw_networkx_nodes(
+        if normal_edges:
+            nx.draw_networkx_edges(
+                g,
+                pos,
+                ax=ax,
+                edgelist=normal_edges,
+                edge_color="#444444",
+                arrows=True,
+                arrowsize=13,
+                width=1.3,
+                connectionstyle="arc3,rad=0.08",
+                node_size=560,
+            )
+        if collider_edges:
+            nx.draw_networkx_edges(
+                g,
+                pos,
+                ax=ax,
+                edgelist=collider_edges,
+                edge_color="#7b2cbf",
+                arrows=True,
+                arrowsize=15,
+                width=2.2,
+                connectionstyle="arc3,rad=0.08",
+                node_size=560,
+            )
+
+        n_col = nx.draw_networkx_nodes(
             g,
             pos,
             ax=ax,
             node_color=node_colors,
             edgecolors=edge_colors,
             linewidths=linewidths,
-            node_size=540,
+            node_size=560,
         )
-        nx.draw_networkx_labels(g, pos, ax=ax, font_size=7.5, font_weight="bold")
-        nx.draw_networkx_edges(
+        if n_col is not None:
+            n_col.set_zorder(4)
+        lbl_dict = nx.draw_networkx_labels(
             g,
             pos,
             ax=ax,
-            edge_color="#444444",
-            arrows=True,
-            arrowsize=13,
-            width=1.3,
-            node_size=540,
+            font_size=7.4,
+            font_weight="bold",
+            bbox={"facecolor": "white", "alpha": 0.65, "edgecolor": "none", "pad": 0.5},
         )
+        for txt in lbl_dict.values():
+            txt.set_zorder(5)
 
         n_rej = int(payload.get("n_rejected_total", 0))
         lbl = _METHOD_LABELS.get(method, method)
         ax.set_title(f"{lbl}\n(rejected={n_rej}, colliders={len(proxy_colliders)})", fontsize=9.5)
+        ax.margins(x=0.22, y=0.18)
         ax.axis("off")
 
-    legend_handles = [
+    legend_handles: list[Any] = [
         Patch(facecolor="#e45756", edgecolor="#222222", label="X (protected)"),
         Patch(facecolor="#4c78a8", edgecolor="#222222", label="Y (outcome)"),
         Patch(facecolor="#54a24b", edgecolor="#222222", label="Z (admissible)"),
         Patch(facecolor="#bab0ac", edgecolor="#222222", label="Free attribute"),
         Patch(facecolor="#bab0ac", edgecolor="#7b2cbf", linewidth=2.2, label="Proxy collider"),
     ]
+    if any_colliders:
+        legend_handles.append(
+            Line2D([0], [0], color="#7b2cbf", linewidth=2.2, label="Collider arc")
+        )
+    eps_raw = panels[0].get("eps")
+    eps_part = f", $\\varepsilon$={float(eps_raw):g}" if eps_raw is not None else ""
     sup = fig.suptitle(
-        f"PrivBayes DAG Comparison: {dataset} (seed={seed})", fontsize=11.5, y=0.98
+        f"PrivBayes DAG Comparison: {pretty_dataset_label(dataset)} (seed={seed}{eps_part})",
+        fontsize=11.5,
+        y=0.98,
     )
     leg = fig.legend(
         handles=legend_handles,
         loc="lower center",
         bbox_to_anchor=(0.5, 0.0),
-        ncol=5,
+        ncol=len(legend_handles),
         fontsize=8,
         frameon=True,
     )

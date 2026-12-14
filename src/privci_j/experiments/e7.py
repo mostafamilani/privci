@@ -55,10 +55,10 @@ from privci_j.methods.aim import default_workload
 from privci_j.methods.base import FitResult
 from privci_j.metrics.constraint import evaluate_constraints
 from privci_j.metrics.downstream import evaluate_downstream
-from privci_j.metrics.fidelity import kl_exact, tvd_k, tvd_to_clean, workload_error
+from privci_j.metrics.fidelity import kl_exact, tvd, tvd_k, tvd_to_clean, workload_error
 from privci_j.metrics.structure import summarize_structure
 from privci_j.metrics.theory import compute_best_split
-from privci_j.models import ProbModel
+from privci_j.models import ProbModel, empirical_marginal
 from privci_j.repair import sequential_repair_table
 
 E7_CSV_COLUMNS: tuple[str, ...] = CSV_COLUMNS
@@ -195,6 +195,10 @@ def _evaluate_and_emit(
     }
     tvd_clean_vals["workload"] = workload_error(
         scenario.clean_train.df, synth_df, dom, workload
+    )
+    tvd_clean_vals["target_pair"] = tvd(
+        empirical_marginal(scenario.clean_train.df, dom, (scenario.attr_a, scenario.attr_b)),
+        empirical_marginal(synth_df, dom, (scenario.attr_a, scenario.attr_b)),
     )
     tvd_corrupt_2 = tvd_k(scenario.corrupt_train.df, synth_df, dom, 2, seed=seed)
 
@@ -360,6 +364,10 @@ def _emit_reference_rows(
     c = scenario.constraint
     tvd2_clean = tvd_to_clean(scenario.clean_train.df, ref_df, dom, 2, seed=seed)
     w_clean = workload_error(scenario.clean_train.df, ref_df, dom, workload)
+    target_pair_clean = tvd(
+        empirical_marginal(scenario.clean_train.df, dom, (scenario.attr_a, scenario.attr_b)),
+        empirical_marginal(ref_df, dom, (scenario.attr_a, scenario.attr_b)),
+    )
     downstream_res = (
         evaluate_downstream(
             ref_df,
@@ -400,6 +408,7 @@ def _emit_reference_rows(
 
     _add("tvd_to_clean", "2", tvd2_clean)
     _add("tvd_to_clean", "workload", w_clean)
+    _add("tvd_to_clean", "target_pair", target_pair_clean)
     _add("table_cmi", c.name, float(ref_cmi))
     _add("clean_cmi", c.name, float(scenario.clean_cmi))
     _add("corrupt_cmi", c.name, float(scenario.corrupt_cmi))

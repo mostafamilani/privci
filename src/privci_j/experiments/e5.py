@@ -205,20 +205,42 @@ def _evaluate_and_emit(
         _add("tvd_k", k_str, v)
     _add("workload_err", "all", w_err)
 
+    excess_vals: list[float] = []
+    floor_vals: list[float] = []
     for c in constraints:
         c_stats = ci_eval["per_constraint"][c.name]
         if not is_repair_table and "model_cmi" in c_stats:
             _add("model_cmi", c.name, float(c_stats["model_cmi"]))
-        _add("table_cmi", c.name, float(c_stats["table_cmi"]))
-        _add("cmi_floor", c.name, float(c_stats["cmi_floor"]))
+        t_cmi = float(c_stats["table_cmi"])
+        c_fl = float(c_stats["cmi_floor"])
+        ex_cmi = max(0.0, t_cmi - c_fl)
+        excess_vals.append(ex_cmi)
+        floor_vals.append(c_fl)
+        _add("table_cmi", c.name, t_cmi)
+        _add("cmi_floor", c.name, c_fl)
+        _add("excess_table_cmi", c.name, ex_cmi)
         _add("ci_pvalue", c.name, float(c_stats["ci_pvalue"]))
 
     _add("max_table_cmi", "all", float(ci_eval["max_table_cmi"]))
+    _add("max_excess_table_cmi", "all", float(max(excess_vals)) if excess_vals else 0.0)
+    _add("max_cmi_floor", "all", float(max(floor_vals)) if floor_vals else 0.0)
     if not is_repair_table and "max_model_cmi" in ci_eval:
         _add("max_model_cmi", "all", float(ci_eval["max_model_cmi"]))
     _add("n_constraints", "all", float(scenario.n_constraints))
 
     if repair_logs:
+        for step_idx, entry in enumerate(repair_logs, start=1):
+            resid_step = entry.get("residual_cmi") or {}
+            repaired_c = str(entry.get("constraint", ""))
+            cyc = int(entry.get("cycle", 1))
+            for c_name in scenario.constraint_order:
+                if c_name in resid_step:
+                    _add(
+                        "repair_step_cmi",
+                        f"s{step_idx:02d}_c{cyc}_{repaired_c}__{c_name}",
+                        float(resid_step[c_name]),
+                    )
+
         by_cycle: dict[int, list[dict[str, Any]]] = defaultdict(list)
         for entry in repair_logs:
             by_cycle[int(entry["cycle"])].append(entry)

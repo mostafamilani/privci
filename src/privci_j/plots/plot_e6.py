@@ -14,30 +14,14 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
-from privci_j.plots.plot_crossover import _METHOD_LABELS
+from privci_j.plots.plot_crossover import _METHOD_LABELS, _text_color_for_bg
+from privci_j.plots.style import apply_pub_rc, save_fig as _save_fig, short_method_label
 
-
-def _save_fig(
-    fig: plt.Figure,
-    out_dir: Path,
-    stem: str,
-    *,
-    extra_artists: Sequence[Any] | None = None,
-) -> tuple[Path, Path]:
-    out_dir.mkdir(parents=True, exist_ok=True)
-    pdf_path = out_dir / f"{stem}.pdf"
-    png_path = out_dir / f"{stem}.png"
-    save_kwargs: dict[str, Any] = {"bbox_inches": "tight", "pad_inches": 0.10}
-    if extra_artists:
-        save_kwargs["bbox_extra_artists"] = list(extra_artists)
-    fig.savefig(pdf_path, **save_kwargs)
-    fig.savefig(png_path, dpi=200, **save_kwargs)
-    plt.close(fig)
-    return pdf_path, png_path
+apply_pub_rc()
 
 
 def _short_label(method: str) -> str:
-    return _METHOD_LABELS.get(method, method).replace(" (struct)", "").replace(" (d-sep)", "")
+    return short_method_label(method)
 
 
 def plot_e6_win_tie_loss(
@@ -77,11 +61,10 @@ def plot_e6_win_tie_loss(
         )
 
     key_metrics = [
-        ("table_cmi", "main", "Table CMI"),
-        ("tvd_k", "2", "2-way TVD"),
-        ("tvd_to_opt", "2", "TVD to OptRepair"),
-        ("auc", "lr", "AUC (LR)"),
-        ("eo_gap", "lr", "EO Gap (LR)"),
+        ("table_cmi", "main", "Table CMI (lower better)"),
+        ("tvd_to_opt", "2", "TVD to OptRepair (lower better)"),
+        ("auc", "lr", "AUC LogReg (higher better)"),
+        ("eo_gap", "lr", "EO Gap LogReg (lower better)"),
     ]
     present_metrics = [
         km
@@ -91,13 +74,43 @@ def plot_e6_win_tie_loss(
     if not present_metrics:
         return []
 
+    # Curate hypothesis-driven pairs (excluding trivial Struct vs Unconstrained) when present
+    curated_pairs = {
+        ("privci_aim", "aim+repair"),
+        ("privci_aim", "aim+decouple"),
+        ("privci_aim", "prefair_g"),
+        ("privci_aim", "privcir"),
+        ("privci_aim", "privci_mst"),
+        ("privci_mst", "mst+repair"),
+        ("privci_mst", "mst+decouple"),
+        ("privci_mst", "prefair_g"),
+        ("privci_mst", "privcir"),
+        ("privci_privbayes", "privbayes+repair"),
+        ("privci_privbayes", "privbayes+decouple"),
+        ("privci_privbayes", "prefair_g"),
+        ("privci_privbayes", "privcir"),
+        ("privci_privbayes", "privci_aim"),
+        ("privci_privbayes", "privci_mst"),
+    }
+    sub_pairs = {
+        (str(a), str(b))
+        for a, b in sub[["method_a", "method_b"]].drop_duplicates().itertuples(index=False, name=None)
+    }
+    if sub_pairs & curated_pairs:
+        sub = sub[
+            [
+                (str(a), str(b)) in curated_pairs
+                for a, b in zip(sub["method_a"], sub["method_b"])
+            ]
+        ].copy()
+
     outputs: list[Path] = []
     n_panels = len(present_metrics)
-    n_cols = min(3, n_panels)
+    n_cols = 2 if n_panels >= 4 else n_panels
     n_rows = int(np.ceil(n_panels / float(n_cols)))
     n_comps = max(1, int(sub[["method_a", "method_b"]].drop_duplicates().shape[0]))
-    fig_h = max(3.6, 0.34 * n_comps * n_rows + 1.4)
-    fig, axes = plt.subplots(n_rows, n_cols, figsize=(5.4 * n_cols, fig_h), squeeze=False)
+    fig_h = max(3.8, 0.34 * n_comps * n_rows + 1.5)
+    fig, axes = plt.subplots(n_rows, n_cols, figsize=(5.8 * n_cols, fig_h), squeeze=False)
     flat_axes = axes.ravel()
 
     for ax, (m_name, m_key, m_title) in zip(flat_axes, present_metrics):
@@ -146,7 +159,7 @@ def plot_e6_win_tie_loss(
 
     handles, lbls = flat_axes[0].get_legend_handles_labels()
     sup = fig.suptitle(
-        f"E6 Pairwise Win / Tie / Loss Summary ({chosen_gran}; * p_Holm<0.05, ** p_Holm<0.01)",
+        f"Pairwise Win / Tie / Loss Summary ({chosen_gran}; * p_Holm<0.05, ** p_Holm<0.01)",
         fontsize=11,
         y=0.99,
     )
@@ -192,7 +205,32 @@ def plot_e6_metric_heatmap(
     if not present:
         return []
 
-    methods = sorted(summary_df["method"].astype(str).unique().tolist())
+    order_pref = [
+        "privci_aim",
+        "aim+repair",
+        "aim+decouple",
+        "privci_mst",
+        "mst+repair",
+        "mst+decouple",
+        "privci_privbayes",
+        "privbayes+repair",
+        "privbayes+decouple",
+        "prefair_g",
+        "privcir",
+        # Unconstrained reference methods placed cleanly at bottom
+        "aim",
+        "mst",
+        "privbayes",
+    ]
+    unconstrained_set = {"aim", "mst", "privbayes"}
+    rank = {m: i for i, m in enumerate(order_pref)}
+    methods = sorted(
+        summary_df["method"].astype(str).unique().tolist(),
+        key=lambda m: (rank.get(m, 999), m),
+    )
+    constrained_methods = [m for m in methods if m not in unconstrained_set]
+    has_constrained = len(constrained_methods) > 0
+
     mat = np.full((len(methods), len(present)), np.nan, dtype=np.float64)
 
     for col_idx, (m_name, m_key, _, direction) in enumerate(present):
@@ -200,16 +238,35 @@ def plot_e6_metric_heatmap(
             (summary_df["metric"] == m_name) & (summary_df["metric_key"] == m_key)
         ].copy()
         asc = direction == "lower"
-        sub["rank"] = sub.groupby(["dataset", "eps"])["mean"].rank(
-            ascending=asc, method="average"
-        )
-        mean_ranks = sub.groupby("method")["rank"].mean()
-        for row_idx, method in enumerate(methods):
-            if method in mean_ranks.index:
-                mat[row_idx, col_idx] = float(mean_ranks.loc[method])
+        if has_constrained:
+            c_sub = sub[sub["method"].astype(str).isin(constrained_methods)].copy()
+            c_sub["rank"] = c_sub.groupby(["dataset", "eps"])["mean"].rank(
+                ascending=asc, method="average"
+            )
+            c_ranks = c_sub.groupby("method")["rank"].mean()
+            for row_idx, method in enumerate(methods):
+                if method in c_ranks.index:
+                    mat[row_idx, col_idx] = float(c_ranks.loc[method])
+                elif method in unconstrained_set:
+                    # Reference rank against the unconstrained-included pool for context
+                    u_sub = sub.copy()
+                    u_sub["rank"] = u_sub.groupby(["dataset", "eps"])["mean"].rank(
+                        ascending=asc, method="average"
+                    )
+                    u_ranks = u_sub.groupby("method")["rank"].mean()
+                    if method in u_ranks.index:
+                        mat[row_idx, col_idx] = float(u_ranks.loc[method])
+        else:
+            sub["rank"] = sub.groupby(["dataset", "eps"])["mean"].rank(
+                ascending=asc, method="average"
+            )
+            mean_ranks = sub.groupby("method")["rank"].mean()
+            for row_idx, method in enumerate(methods):
+                if method in mean_ranks.index:
+                    mat[row_idx, col_idx] = float(mean_ranks.loc[method])
 
     fig_h = max(4.2, 0.36 * len(methods) + 1.5)
-    fig, ax = plt.subplots(figsize=(max(6.8, 1.05 * len(present) + 2.2), fig_h))
+    fig, ax = plt.subplots(figsize=(max(6.8, 1.08 * len(present) + 2.4), fig_h))
     masked = np.ma.masked_invalid(mat)
     cmap = plt.get_cmap("YlGnBu_r").with_extremes(bad="#eeeeee")
     im = ax.imshow(masked, cmap=cmap, aspect="auto")
@@ -217,17 +274,64 @@ def plot_e6_metric_heatmap(
     ax.set_xticks(np.arange(len(present)))
     ax.set_xticklabels([ms[2] for ms in present], rotation=25, ha="right", fontsize=8.8)
     ax.set_yticks(np.arange(len(methods)))
-    ax.set_yticklabels([_METHOD_LABELS.get(m, m) for m in methods], fontsize=8.5)
+    y_labels = [
+        (f"{_METHOD_LABELS.get(m, m)} [ref]" if m in unconstrained_set and has_constrained else _METHOD_LABELS.get(m, m))
+        for m in methods
+    ]
+    ax.set_yticklabels(y_labels, fontsize=8.5)
+
+    def _fam(m: str) -> str:
+        low = m.lower()
+        if low in unconstrained_set and has_constrained:
+            return "unconstrained_ref"
+        if "aim" in low:
+            return "aim"
+        if "mst" in low:
+            return "mst"
+        if "privbayes" in low:
+            return "privbayes"
+        return "other"
+
+    for r_i in range(1, len(methods)):
+        f_prev = _fam(methods[r_i - 1])
+        f_cur = _fam(methods[r_i])
+        if f_cur != f_prev:
+            is_ref_border = f_cur == "unconstrained_ref"
+            ax.axhline(
+                r_i - 0.5,
+                color="#222222" if is_ref_border else "white",
+                linestyle="--" if is_ref_border else "-",
+                linewidth=1.8 if is_ref_border else 2.0,
+            )
+    # Visual dividers between CI, Fidelity, and Downstream metric groups
+    ax.axvline(0.5, color="white", linewidth=2.0)
+    if len(present) > 4:
+        ax.axvline(3.5, color="white", linewidth=2.0)
 
     for i in range(len(methods)):
         for j in range(len(present)):
             val = mat[i, j]
             if np.isfinite(val):
-                ax.text(j, i, f"{val:.1f}", ha="center", va="center", fontsize=8, color="#111111")
+                cell_col = cmap(im.norm(val))
+                ax.text(
+                    j,
+                    i,
+                    f"{val:.1f}",
+                    ha="center",
+                    va="center",
+                    fontsize=8,
+                    color=_text_color_for_bg(cell_col),
+                    fontweight="medium",
+                )
 
     cbar = fig.colorbar(im, ax=ax, shrink=0.85)
-    cbar.set_label("Mean Rank Across (Dataset, eps) — Lower is Better", fontsize=8.5)
-    ax.set_title("E6 End-to-End B1 Method Rank Summary", fontsize=11)
+    cbar.set_label(
+        "Mean Rank Among Constrained Methods (Lower = Better)"
+        if has_constrained
+        else "Mean Rank Across (Dataset, eps) — Lower is Better",
+        fontsize=8.5,
+    )
+    ax.set_title("End-to-End B1 Method Rank Summary (Constrained Pool + Unconstrained Ref.)", fontsize=11)
     fig.tight_layout()
     return list(_save_fig(fig, out_dir, "e6_method_rank_heatmap"))
 

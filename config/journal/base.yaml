@@ -23,6 +23,7 @@ e2:
     - privbayes+decouple
     - privbayes
     - privcir
+    - prefair_g
   eps: [0.1, 0.5, 1.0, 5.0, 10.0]
   delta: 1.0e-9
   seeds: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
@@ -271,26 +272,39 @@ e9:
   seeds: [0, 1, 2, 3, 4]
   track_memory: false
   scenarios:
+    - {d: 6, k: 2, n: 10000, n_constraints: 1, sweep: dim}
     - {d: 10, k: 2, n: 10000, n_constraints: 1, sweep: dim}
+    - {d: 15, k: 2, n: 10000, n_constraints: 1, sweep: dim}
     - {d: 20, k: 2, n: 10000, n_constraints: 1, sweep: anchor}
+    - {d: 30, k: 2, n: 10000, n_constraints: 1, sweep: dim}
     - {d: 50, k: 2, n: 10000, n_constraints: 1, sweep: dim}
+    - {d: 75, k: 2, n: 10000, n_constraints: 1, sweep: dim}
     - {d: 100, k: 2, n: 10000, n_constraints: 1, sweep: dim}
     - {d: 20, k: 2, n: 10000, n_constraints: 2, sweep: constraints}
     - {d: 20, k: 2, n: 10000, n_constraints: 3, sweep: constraints}
+    - {d: 20, k: 2, n: 10000, n_constraints: 4, sweep: constraints}
     - {d: 20, k: 2, n: 10000, n_constraints: 5, sweep: constraints}
+    - {d: 20, k: 2, n: 10000, n_constraints: 8, sweep: constraints}
+    - {d: 20, k: 2, n: 10000, n_constraints: 10, sweep: constraints}
+    - {d: 10, k: 3, n: 10000, n_constraints: 1, sweep: card}
     - {d: 10, k: 4, n: 10000, n_constraints: 1, sweep: card}
+    - {d: 10, k: 6, n: 10000, n_constraints: 1, sweep: card}
     - {d: 10, k: 8, n: 10000, n_constraints: 1, sweep: card}
+    - {d: 10, k: 12, n: 10000, n_constraints: 1, sweep: card}
+    - {d: 10, k: 16, n: 10000, n_constraints: 1, sweep: card}
     - {d: 20, k: 2, n: 1000, n_constraints: 1, sweep: n}
+    - {d: 20, k: 2, n: 3000, n_constraints: 1, sweep: n}
+    - {d: 20, k: 2, n: 30000, n_constraints: 1, sweep: n}
     - {d: 20, k: 2, n: 100000, n_constraints: 1, sweep: n}
   admission_microbench:
-    d_list: [10, 20, 50, 100]
-    n_constraints_list: [1, 2, 3, 5]
+    d_list: [10, 15, 20, 30, 50, 75, 100]
+    n_constraints_list: [1, 2, 3, 5, 8]
     n_queries: 200
   aim:
     degree: 2
     degree_by_dim:
       10: 2
-    rounds: 64
+    rounds: 96
     max_dim: 30
     max_cells: 10000
     max_model_size: 40.0

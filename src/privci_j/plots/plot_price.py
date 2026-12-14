@@ -10,6 +10,7 @@ import argparse
 import json
 import math
 from pathlib import Path
+import re
 from typing import Any, Mapping, Sequence
 
 import matplotlib.pyplot as plt
@@ -17,16 +18,29 @@ from matplotlib.patches import Patch
 import numpy as np
 import pandas as pd
 
+from privci_j.plots.style import apply_pub_rc, mean_ci95, pretty_dataset_label, save_fig
+
+apply_pub_rc()
+
+_B4_RE = re.compile(r"^b4_a(?P<a>[0-9p]+)_b(?P<b>[0-9p]+)_c(?P<c>[0-9p]+)")
+
+
+def _pretty_dataset_label(dataset: str) -> str:
+    return pretty_dataset_label(dataset)
+
+
+def _dataset_sort_key(dataset: str) -> tuple[int, float, float, str]:
+    low = str(dataset).strip().lower()
+    m = _B4_RE.match(low)
+    if m:
+        a_v = float(m.group("a").replace("p", "."))
+        b_v = float(m.group("b").replace("p", "."))
+        return (1, a_v, b_v, low)
+    return (0, 0.0, 0.0, low)
+
 
 def _mean_ci95(values: Sequence[float]) -> tuple[float, float]:
-    arr = np.asarray(values, dtype=np.float64)
-    if arr.size == 0:
-        return 0.0, 0.0
-    mean = float(np.mean(arr))
-    if arr.size <= 1:
-        return mean, 0.0
-    se = float(np.std(arr, ddof=1)) / math.sqrt(float(arr.size))
-    return mean, 1.96 * se
+    return mean_ci95(values)
 
 
 def _load_structures(structures_dir: Path) -> dict[str, dict[str, Any]]:
@@ -91,6 +105,17 @@ def plot_dataset_waterfall(
     # Order free attributes by descending mean waterfall increment, tie-broken lexicographically.
     attr_stats.sort(key=lambda item: (-item[1], item[0]))
 
+    # Collapse small tail beyond top-5 contributors so wide real datasets stay crisp
+    collapsed_tail = False
+    if len(attr_stats) > 6:
+        head = attr_stats[:5]
+        tail = attr_stats[5:]
+        tail_sum = sum(item[1] for item in tail)
+        tail_sides = {item[3] for item in tail}
+        tail_side = next(iter(tail_sides)) if len(tail_sides) == 1 else "mixed"
+        attr_stats = head + [(f"{len(tail)} other attrs", tail_sum, 0.0, tail_side)]
+        collapsed_tail = True
+
     labels: list[str] = ["Repair\nCMI(X;Y|Z)"]
     bottoms: list[float] = [0.0]
     heights: list[float] = [repair_mean]
@@ -99,7 +124,10 @@ def plot_dataset_waterfall(
 
     running = repair_mean
     for attr, delta_m, _delta_ci, side in attr_stats:
-        labels.append(f"+ {attr}\n({side})")
+        if side == "mixed":
+            labels.append(f"+ {attr}")
+        else:
+            labels.append(f"+ {attr}\n({side})")
         bottoms.append(running)
         heights.append(delta_m)
         cis.append(0.0)
@@ -107,8 +135,10 @@ def plot_dataset_waterfall(
             colors.append("#bab0ac")
         elif side == "L":
             colors.append("#f58518")
-        else:
+        elif side == "R":
             colors.append("#54a24b")
+        else:
+            colors.append("#8c8c8c")
         running += delta_m
 
     labels.append("BestSplit\nCMI(L;R|Z)")
@@ -186,10 +216,10 @@ def plot_dataset_waterfall(
         )
 
     ax.set_xticks(x)
-    ax.set_xticklabels(labels, fontsize=8.5, rotation=20 if len(labels) > 7 else 0, ha="right" if len(labels) > 7 else "center")
+    ax.set_xticklabels(labels, fontsize=8.5, rotation=16 if (len(labels) > 6 and not collapsed_tail) else 0, ha="right" if (len(labels) > 6 and not collapsed_tail) else "center")
     ax.set_ylabel("CMI (nats)", fontsize=10)
     ax.set_title(
-        f"E1 Structural Price Waterfall: {dataset} (price = {best_mean - repair_mean:.4f} nats)",
+        f"Structural Price Waterfall: {_pretty_dataset_label(dataset)} (Price = {best_mean - repair_mean:.4f} nats)",
         fontsize=11,
         pad=10,
     )
@@ -201,16 +231,14 @@ def plot_dataset_waterfall(
         Patch(facecolor="#54a24b", edgecolor="#222222", label="Proxy on R (Y side)"),
         Patch(facecolor="#e45756", edgecolor="#222222", label="BestSplit total"),
     ]
+    if collapsed_tail:
+        legend_handles.append(
+            Patch(facecolor="#8c8c8c", edgecolor="#222222", label="Remaining attributes")
+        )
     ax.legend(handles=legend_handles, loc="upper left", frameon=True, fontsize=8)
     fig.tight_layout()
 
-    out_dir.mkdir(parents=True, exist_ok=True)
-    pdf_path = out_dir / f"price_waterfall_{dataset}.pdf"
-    png_path = out_dir / f"price_waterfall_{dataset}.png"
-    fig.savefig(pdf_path, bbox_inches="tight")
-    fig.savefig(png_path, dpi=200, bbox_inches="tight")
-    plt.close(fig)
-    return pdf_path, png_path
+    return save_fig(fig, out_dir, f"price_waterfall_{dataset}")
 
 
 def _nonneg_yerr(means: Sequence[float], cis: Sequence[float]) -> np.ndarray | None:
@@ -233,16 +261,22 @@ def plot_price_summary(
     sub_df = df
     if benchmark is not None and "benchmark" in df.columns:
         sub_df = df[df["benchmark"].astype(str).str.upper() == str(benchmark).strip().upper()]
-    datasets = sorted(sub_df["dataset"].astype(str).unique())
+    datasets = sorted(sub_df["dataset"].astype(str).unique(), key=_dataset_sort_key)
     if not datasets:
         raise ValueError("No datasets found in E1 CSV.")
+    pretty_labels = [_pretty_dataset_label(ds) for ds in datasets]
+    has_real = any(not ds.lower().startswith("b4_") for ds in datasets)
+    has_syn = any(ds.lower().startswith("b4_") for ds in datasets)
+    split_idx = (
+        next((i for i, ds in enumerate(datasets) if ds.lower().startswith("b4_")), None)
+        if (has_real and has_syn)
+        else None
+    )
 
     repair_means, repair_cis = [], []
     price_means, best_cis = [], []
-    cl_sc_means, cl_sc_cis = [], []
-    ci_sc_means, ci_sc_cis = [], []
-    cl_mi_means, cl_mi_cis = [], []
-    ci_mi_means, ci_mi_cis = [], []
+    kl_diff_means, kl_diff_cis = [], []
+    mi_ret_means, mi_ret_cis = [], []
 
     for ds in datasets:
         sub_bs = sub_df[(sub_df["dataset"] == ds) & (sub_df["method"] == "best_split")]
@@ -256,22 +290,31 @@ def plot_price_summary(
 
         sub_cl = sub_df[(sub_df["dataset"] == ds) & (sub_df["method"] == "chow_liu")]
         sub_ci = sub_df[(sub_df["dataset"] == ds) & (sub_df["method"] == "chow_liu_ci")]
-        m1, c1 = _mean_ci95(sub_cl[sub_cl["metric"] == "structural_cost"]["value"].to_numpy(dtype=np.float64))
-        m2, c2 = _mean_ci95(sub_ci[sub_ci["metric"] == "structural_cost"]["value"].to_numpy(dtype=np.float64))
-        cl_sc_means.append(m1)
-        cl_sc_cis.append(c1)
-        ci_sc_means.append(m2)
-        ci_sc_cis.append(c2)
+        kl_cl = sub_cl[sub_cl["metric"] == "structural_cost"][["fold", "value"]].rename(columns={"value": "cl"})
+        kl_ci = sub_ci[sub_ci["metric"] == "structural_cost"][["fold", "value"]].rename(columns={"value": "ci"})
+        kl_m = kl_cl.merge(kl_ci, on="fold", how="inner")
+        if not kl_m.empty:
+            diffs = np.maximum(0.0, kl_m["ci"].to_numpy(dtype=np.float64) - kl_m["cl"].to_numpy(dtype=np.float64))
+            dm, dc = _mean_ci95(diffs)
+        else:
+            dm, dc = 0.0, 0.0
+        kl_diff_means.append(dm)
+        kl_diff_cis.append(dc)
 
-        mi1, mic1 = _mean_ci95(sub_cl[sub_cl["metric"] == "mi_sum"]["value"].to_numpy(dtype=np.float64))
-        mi2, mic2 = _mean_ci95(sub_ci[sub_ci["metric"] == "mi_sum"]["value"].to_numpy(dtype=np.float64))
-        cl_mi_means.append(mi1)
-        cl_mi_cis.append(mic1)
-        ci_mi_means.append(mi2)
-        ci_mi_cis.append(mic2)
+        mi_cl = sub_cl[sub_cl["metric"] == "mi_sum"][["fold", "value"]].rename(columns={"value": "cl"})
+        mi_ci = sub_ci[sub_ci["metric"] == "mi_sum"][["fold", "value"]].rename(columns={"value": "ci"})
+        mi_m = mi_cl.merge(mi_ci, on="fold", how="inner")
+        if not mi_m.empty:
+            denom = np.maximum(1e-12, mi_m["cl"].to_numpy(dtype=np.float64))
+            pcts = np.clip(100.0 * mi_m["ci"].to_numpy(dtype=np.float64) / denom, 0.0, 100.0)
+            rm, rc = _mean_ci95(pcts)
+        else:
+            rm, rc = 100.0, 0.0
+        mi_ret_means.append(rm)
+        mi_ret_cis.append(rc)
 
     x = np.arange(len(datasets), dtype=np.float64)
-    fig, axes = plt.subplots(1, 3, figsize=(max(12.0, 2.2 * len(datasets) + 6.0), 4.4))
+    fig, axes = plt.subplots(1, 3, figsize=(max(12.2, 2.2 * len(datasets) + 6.2), 4.4))
 
     # Panel (a): Repair cost + Price = BestSplit cost
     ax0 = axes[0]
@@ -286,89 +329,85 @@ def plot_price_summary(
         label="Structural price",
         zorder=3,
     )
+    totals = [r + p for r, p in zip(repair_means, price_means)]
     if any(c > 0.0 for c in best_cis):
-        totals = [r + p for r, p in zip(repair_means, price_means)]
         ax0.errorbar(x, totals, yerr=_nonneg_yerr(totals, best_cis), fmt="none", ecolor="#111111", capsize=3, zorder=4)
+    y0_top = max(totals + [1e-4])
+    for xi, r_v, tot_v, ci_v in zip(x, repair_means, totals, best_cis):
+        if r_v > 1e-4 and tot_v > r_v * 1.15:
+            ax0.text(
+                xi,
+                tot_v + ci_v + 0.02 * y0_top,
+                f"×{tot_v / r_v:.1f}",
+                ha="center",
+                va="bottom",
+                fontsize=7.8,
+                color="#333333",
+            )
+    ax0.set_ylim(0.0, y0_top * 1.18)
     ax0.set_title("(a) Repair Cost vs. Price of Structure", fontsize=10.5)
     ax0.set_ylabel("CMI (nats)")
     ax0.set_xticks(x)
-    ax0.set_xticklabels(datasets, rotation=20, ha="right")
+    ax0.set_xticklabels(pretty_labels, rotation=22, ha="right")
     ax0.grid(axis="y", linestyle="--", alpha=0.35, zorder=0)
+    if split_idx is not None:
+        ax0.axvline(split_idx - 0.5, color="#7f8c8d", linestyle="--", linewidth=1.0, alpha=0.75, zorder=2)
     ax0.legend(fontsize=8, frameon=True)
 
-    # Panel (b): ChowLiu vs ChowLiuCI structural_cost
+    # Panel (b): Structural Tree KL Overhead (ChowLiu-CI minus ChowLiu)
     ax1 = axes[1]
-    w = 0.35
     ax1.bar(
-        x - w / 2.0,
-        cl_sc_means,
-        width=w,
-        yerr=_nonneg_yerr(cl_sc_means, cl_sc_cis),
-        capsize=3,
-        color="#72b7b2",
-        edgecolor="#222222",
-        label="ChowLiu",
-        zorder=3,
-    )
-    ax1.bar(
-        x + w / 2.0,
-        ci_sc_means,
-        width=w,
-        yerr=_nonneg_yerr(ci_sc_means, ci_sc_cis),
+        x,
+        kl_diff_means,
+        width=0.55,
+        yerr=_nonneg_yerr(kl_diff_means, kl_diff_cis),
         capsize=3,
         color="#e45756",
         edgecolor="#222222",
-        label="ChowLiu-CI",
+        label=r"$\Delta \mathrm{KL}$ (CL-CI $-$ CL)",
         zorder=3,
     )
-    ax1.set_title("(b) Tree Structural Cost KL(P || P_T)", fontsize=10.5)
-    ax1.set_ylabel("KL Divergence (nats)")
+    y1_top = max(kl_diff_means + [1e-4])
+    for xi, dm, dc in zip(x, kl_diff_means, kl_diff_cis):
+        ax1.text(xi, dm + dc + 0.02 * y1_top, f"+{dm:.3f}", ha="center", va="bottom", fontsize=7.5)
+    ax1.set_ylim(0.0, y1_top * 1.20)
+    ax1.set_title("(b) Tree Structural KL Overhead", fontsize=10.5)
+    ax1.set_ylabel(r"$\mathrm{KL}(P \| P_{\mathrm{CL\text{-}CI}}) - \mathrm{KL}(P \| P_{\mathrm{CL}})$ (nats)")
     ax1.set_xticks(x)
-    ax1.set_xticklabels(datasets, rotation=20, ha="right")
+    ax1.set_xticklabels(pretty_labels, rotation=22, ha="right")
     ax1.grid(axis="y", linestyle="--", alpha=0.35, zorder=0)
-    ax1.legend(fontsize=8, frameon=True)
+    if split_idx is not None:
+        ax1.axvline(split_idx - 0.5, color="#7f8c8d", linestyle="--", linewidth=1.0, alpha=0.75, zorder=2)
 
-    # Panel (c): ChowLiu vs ChowLiuCI MI sum
+    # Panel (c): % Mutual Information Retained by ChowLiu-CI
     ax2 = axes[2]
     ax2.bar(
-        x - w / 2.0,
-        cl_mi_means,
-        width=w,
-        yerr=_nonneg_yerr(cl_mi_means, cl_mi_cis),
+        x,
+        mi_ret_means,
+        width=0.55,
+        yerr=_nonneg_yerr(mi_ret_means, mi_ret_cis),
         capsize=3,
         color="#72b7b2",
         edgecolor="#222222",
-        label="ChowLiu",
         zorder=3,
     )
-    ax2.bar(
-        x + w / 2.0,
-        ci_mi_means,
-        width=w,
-        yerr=_nonneg_yerr(ci_mi_means, ci_mi_cis),
-        capsize=3,
-        color="#e45756",
-        edgecolor="#222222",
-        label="ChowLiu-CI",
-        zorder=3,
-    )
-    ax2.set_title("(c) Tree Total Mutual Information", fontsize=10.5)
-    ax2.set_ylabel("Sum of Edge MI (nats)")
+    ax2.axhline(100.0, color="#333333", linestyle="--", linewidth=1.0, alpha=0.7, label="Unconstrained (100%)", zorder=2)
+    for xi, rm, rc in zip(x, mi_ret_means, mi_ret_cis):
+        ax2.text(xi, min(109.0, rm + rc + 1.8), f"{rm:.1f}%", ha="center", va="bottom", fontsize=7.5)
+    ax2.set_ylim(0.0, 114.0)
+    ax2.set_title("(c) Tree Mutual Information Retained", fontsize=10.5)
+    ax2.set_ylabel(r"$\mathrm{MI}_{\mathrm{sum}}(\mathrm{ChowLiu\text{-}CI})\ /\ \mathrm{MI}_{\mathrm{sum}}(\mathrm{ChowLiu})$ (%)")
     ax2.set_xticks(x)
-    ax2.set_xticklabels(datasets, rotation=20, ha="right")
+    ax2.set_xticklabels(pretty_labels, rotation=22, ha="right")
     ax2.grid(axis="y", linestyle="--", alpha=0.35, zorder=0)
-    ax2.legend(fontsize=8, frameon=True)
+    if split_idx is not None:
+        ax2.axvline(split_idx - 0.5, color="#7f8c8d", linestyle="--", linewidth=1.0, alpha=0.75, zorder=2)
+    ax2.legend(fontsize=8, loc="lower left", frameon=True)
 
     if benchmark is not None:
-        fig.suptitle(f"E1 Price of Structure Summary ({benchmark})", fontsize=11.5, y=1.01)
+        fig.suptitle(f"Price of Undirected Structure Summary ({benchmark})", fontsize=11.5, y=1.01)
     fig.tight_layout()
-    out_dir.mkdir(parents=True, exist_ok=True)
-    pdf_path = out_dir / f"{stem}.pdf"
-    png_path = out_dir / f"{stem}.png"
-    fig.savefig(pdf_path, bbox_inches="tight")
-    fig.savefig(png_path, dpi=200, bbox_inches="tight")
-    plt.close(fig)
-    return pdf_path, png_path
+    return save_fig(fig, out_dir, stem)
 
 
 def generate_price_plots(
