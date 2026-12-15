@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ProcessPoolExecutor
+import gc
 import hashlib
 import inspect
 import json
@@ -97,20 +98,28 @@ def make_process_pool(
     max_workers: int,
     initializer: Callable[[], None] | None = None,
     *,
-    max_tasks_per_child: int = 20,
+    max_tasks_per_child: int | None = None,
 ) -> ProcessPoolExecutor:
-    """Configure parent thread/XLA env and construct ProcessPoolExecutor safely."""
+    """Configure parent thread/XLA env and construct ProcessPoolExecutor safely.
+
+    Defaults ``max_tasks_per_child`` to ``None`` to avoid a CPython 3.11/3.12
+    ``ProcessPoolExecutor`` deadlock when workers exit while tasks remain queued;
+    long-lived worker memory is bounded via ``maybe_clear_jax_caches`` + ``gc.collect()``.
+    """
     configure_single_thread_env()
     kwargs: dict[str, Any] = {"max_workers": int(max_workers)}
     if initializer is not None:
         kwargs["initializer"] = initializer
-    if "max_tasks_per_child" in inspect.signature(ProcessPoolExecutor).parameters:
+    if (
+        max_tasks_per_child is not None
+        and "max_tasks_per_child" in inspect.signature(ProcessPoolExecutor).parameters
+    ):
         kwargs["max_tasks_per_child"] = int(max_tasks_per_child)
     return ProcessPoolExecutor(**kwargs)
 
 
-def maybe_clear_jax_caches(every: int = 8) -> None:
-    """Periodically clear JAX XLA compilation caches to bound worker RAM usage."""
+def maybe_clear_jax_caches(every: int = 4) -> None:
+    """Periodically clear JAX XLA compilation caches and run GC to bound worker RAM usage."""
     global _JAX_CLEAR_COUNTER
     _JAX_CLEAR_COUNTER += 1
     if every > 0 and (_JAX_CLEAR_COUNTER % every) == 0:
@@ -120,6 +129,7 @@ def maybe_clear_jax_caches(every: int = 8) -> None:
             jax.clear_caches()
         except Exception:
             pass
+        gc.collect()
 
 
 def atomic_replace_with_retry(

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import as_completed
 import json
 import math
 from pathlib import Path
@@ -11,6 +12,7 @@ import pandas as pd
 import yaml
 
 from privci_j.benchmarks.synthetic import B4Spec, generate_b4_dataset
+from privci_j.experiments.common import make_process_pool
 from privci_j.experiments.e2 import DEFAULT_E2_METHODS, E2_CSV_COLUMNS, run_e2, run_e2_cell
 from privci_j.metrics.theory import compute_best_split
 from privci_j.plots.plot_crossover import main as plot_crossover_main
@@ -214,3 +216,11 @@ def test_e2_decouple_dp_golden_rule_and_shared_sample(tmp_path: Path) -> None:
     # Ensure compute_best_split is imported & valid on synthetic domain
     bs_real = compute_best_split(b4_a.train.df, b4_a.domain, b4_a.spec.constraints[0])
     assert set(dec_payload["side"].keys()) == set(bs_real.side.keys())
+
+
+def test_make_process_pool_completes_beyond_former_recycle_limit() -> None:
+    """Verify make_process_pool completes >40 tasks across 2 workers without hanging."""
+    with make_process_pool(2) as pool:
+        futs = [pool.submit(math.sqrt, float(i)) for i in range(60)]
+        results = sorted(fut.result(timeout=15) for fut in as_completed(futs))
+    assert results == sorted(math.sqrt(float(i)) for i in range(60))
