@@ -444,3 +444,104 @@ def test_e8_b4_true_kl_and_mi_ratio_n_train_join(tmp_path: Path) -> None:
 
     # B5 fold=None must not break or appear in generate_dag_plots
     assert generate_dag_plots(out_dir, fold=1) == []
+
+
+def test_separation_layout_and_per_panel_side_placement(tmp_path: Path) -> None:
+    """Each partitioned panel must place nodes inside its own L/Z/R/Isolated bucket."""
+    from privci_j.plots.plot_structures import (
+        _panel_layout_for_payload,
+        compute_separation_layout,
+    )
+
+    attrs = ["X", "Y", "Z1", "Z2", "WL1", "WL2", "WL3", "WL4", "WL5", "WR1", "ISO1"]
+    x_set, y_set, z_set = {"X"}, {"Y"}, {"Z1", "Z2"}
+    side_map = {
+        "WL1": "L",
+        "WL2": "L",
+        "WL3": "L",
+        "WL4": "L",
+        "WL5": "L",
+        "WR1": "R",
+        "ISO1": "isolated",
+    }
+    pos = compute_separation_layout(attrs, x_set, y_set, z_set, side_map=side_map)
+
+    assert pos["X"][0] < -2.0
+    assert pos["Y"][0] > 2.0
+    for i in range(1, 6):
+        assert -2.2 <= pos[f"WL{i}"][0] <= -0.8
+    assert 0.8 <= pos["WR1"][0] <= 2.2
+    assert pos["Z1"][0] == 0.0 and pos["Z2"][0] == 0.0
+    # Isolated node sits below Z nodes with clear vertical separation (no collision)
+    assert pos["ISO1"][1] < min(pos["Z1"][1], pos["Z2"][1]) - 0.5
+    # All coordinates are distinct
+    assert len(set(pos.values())) == len(attrs)
+
+    constraints = [{"name": "main", "X": ["X"], "Y": ["Y"], "Z": ["Z1"]}]
+    cl_ci = {
+        "run_id": "e1_B1_demo_f1_chow_liu_ci",
+        "experiment": "e1",
+        "benchmark": "B1",
+        "dataset": "demo",
+        "method": "chow_liu_ci",
+        "fold": 1,
+        "n_frac": 1.0,
+        "seed": 0,
+        "eps": None,
+        "domain": {"X": 2, "Y": 2, "Z1": 2, "W1": 2},
+        "constraints": constraints,
+        "edges": [["Z1", "Y"], ["W1", "Y"], ["X", "Z1"]],
+        "side": {"W1": "R"},
+    }
+    pmst = {
+        "run_id": "e3_B1_demo_f1_nf1_e10_s0_privci_mst_sep",
+        "experiment": "e3",
+        "benchmark": "B1",
+        "dataset": "demo",
+        "method": "privci_mst",
+        "fold": 1,
+        "n_frac": 1.0,
+        "seed": 0,
+        "eps": 10.0,
+        "domain": {"X": 2, "Y": 2, "Z1": 2, "W1": 2},
+        "constraints": constraints,
+        "edges": [["Z1", "Y"], ["X", "W1"], ["X", "Z1"]],
+        "side": {"W1": "L"},
+    }
+    unc_mst = {
+        "run_id": "e3_B1_demo_f1_nf1_e10_s0_mst_unconstrained",
+        "experiment": "e3",
+        "benchmark": "B1",
+        "dataset": "demo",
+        "method": "mst",
+        "fold": 1,
+        "n_frac": 1.0,
+        "seed": 0,
+        "eps": 10.0,
+        "domain": {"X": 2, "Y": 2, "Z1": 2, "W1": 2},
+        "constraints": constraints,
+        "edges": [["X", "W1"], ["W1", "Y"], ["X", "Z1"]],
+        "side": {},
+    }
+
+    all_nodes = ["X", "Y", "Z1", "W1"]
+    ref_pos = compute_separation_layout(all_nodes, {"X"}, {"Y"}, {"Z1"}, side_map=cl_ci["side"])
+    cl_pos, cl_part = _panel_layout_for_payload(all_nodes, {"X"}, {"Y"}, {"Z1"}, cl_ci, ref_pos)
+    pm_pos, pm_part = _panel_layout_for_payload(all_nodes, {"X"}, {"Y"}, {"Z1"}, pmst, ref_pos)
+    um_pos, um_part = _panel_layout_for_payload(all_nodes, {"X"}, {"Y"}, {"Z1"}, unc_mst, ref_pos)
+
+    assert cl_part is True and cl_pos["W1"][0] > 0.75
+    assert pm_part is True and pm_pos["W1"][0] < -0.75
+    assert um_part is False and um_pos == ref_pos
+
+    paths = plot_structure_panels(
+        [unc_mst, pmst, cl_ci],
+        dataset="demo",
+        seed=0,
+        eps=10.0,
+        fold=1,
+        out_dir=tmp_path / "structures",
+    )
+    assert len(paths) == 2
+    for p in paths:
+        assert p.is_file() and p.stat().st_size > 0

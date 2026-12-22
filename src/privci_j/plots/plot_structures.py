@@ -10,11 +10,12 @@ import argparse
 import json
 import math
 from pathlib import Path
+import re
 from typing import Any, Mapping, Sequence
 
 import matplotlib.pyplot as plt
 from matplotlib.lines import Line2D
-from matplotlib.patches import Patch
+from matplotlib.patches import FancyBboxPatch, Patch
 import networkx as nx
 import numpy as np
 
@@ -22,6 +23,8 @@ from privci_j.plots.plot_crossover import _METHOD_LABELS
 from privci_j.plots.style import apply_pub_rc, maybe_suptitle, pretty_dataset_label, save_fig as _save_fig
 
 apply_pub_rc()
+
+_SEED_TOKEN_RE = re.compile(r"_s(\d+)_")
 
 _LABELS: dict[str, str] = {
     **_METHOD_LABELS,
@@ -31,11 +34,28 @@ _LABELS: dict[str, str] = {
 }
 
 
-def _load_structures(structures_dir: Path) -> list[dict[str, Any]]:
+def _load_structures(
+    structures_dir: Path,
+    *,
+    skip_prefixes: Sequence[str] = (),
+    skip_substrings: Sequence[str] = (),
+    seed: int | None = None,
+) -> list[dict[str, Any]]:
     if not structures_dir.is_dir():
         return []
     out: list[dict[str, Any]] = []
     for p in sorted(structures_dir.glob("*.json")):
+        name = p.name
+        if name.startswith("._"):
+            continue
+        if skip_prefixes and name.startswith(tuple(skip_prefixes)):
+            continue
+        if skip_substrings and any(sub in name for sub in skip_substrings):
+            continue
+        if seed is not None and name.startswith(("e3_", "e8_")):
+            m = _SEED_TOKEN_RE.search(name)
+            if m is not None and int(m.group(1)) != int(seed):
+                continue
         with p.open("r", encoding="utf-8") as f:
             out.append(json.load(f))
     return out
@@ -150,6 +170,15 @@ def compute_dataset_layout(
     return {k: (float(v[0]), float(v[1])) for k, v in coords.items()}
 
 
+def _centered_y(k: int, step: float) -> list[float]:
+    if k <= 0:
+        return []
+    if k == 1:
+        return [0.0]
+    half = 0.5 * step * float(k - 1)
+    return [float(v) for v in np.linspace(half, -half, k)]
+
+
 def compute_separation_layout(
     attrs: Sequence[str],
     x_set: set[str],
@@ -159,39 +188,94 @@ def compute_separation_layout(
 ) -> dict[str, tuple[float, float]]:
     """Deterministic 5-column separation layout: X (-2.8) | L (-1.4) | Z (0) | R (+1.4) | Y (+2.8)."""
     s_map = side_map or {}
-    cols: dict[float, list[str]] = {-2.8: [], -1.4: [], 0.0: [], 1.4: [], 2.8: []}
+    x_nodes: list[str] = []
+    l_nodes: list[str] = []
+    z_nodes: list[str] = []
+    r_nodes: list[str] = []
+    y_nodes: list[str] = []
     iso_nodes: list[str] = []
     for a in attrs:
         if a in x_set:
-            cols[-2.8].append(a)
+            x_nodes.append(a)
         elif a in y_set:
-            cols[2.8].append(a)
+            y_nodes.append(a)
         elif a in z_set:
-            cols[0.0].append(a)
+            z_nodes.append(a)
         else:
             s_val = str(s_map.get(a, "")).strip()
             if s_val == "L":
-                cols[-1.4].append(a)
+                l_nodes.append(a)
             elif s_val == "R":
-                cols[1.4].append(a)
+                r_nodes.append(a)
             else:
                 iso_nodes.append(a)
 
-    # Distribute unassigned/isolated free attributes cleanly in center band without colliding with Z
-    cols[0.0].extend(iso_nodes)
-
     pos: dict[str, tuple[float, float]] = {}
-    for x_coord, node_list in cols.items():
-        if not node_list:
-            continue
-        k = len(node_list)
-        if abs(x_coord) in (1.4,):
-            y_vals = np.linspace(0.9, -0.9, k) if k > 1 else [0.22]
+
+    for node, y_v in zip(x_nodes, _centered_y(len(x_nodes), 0.56)):
+        pos[node] = (-2.8, y_v)
+    for node, y_v in zip(y_nodes, _centered_y(len(y_nodes), 0.56)):
+        pos[node] = (2.8, y_v)
+
+    for side_nodes, x_center, x_pair in (
+        (l_nodes, -1.4, (-1.75, -1.05)),
+        (r_nodes, 1.4, (1.05, 1.75)),
+    ):
+        k = len(side_nodes)
+        if k == 1:
+            pos[side_nodes[0]] = (x_center, 0.25)
+        elif k < 5:
+            for node, y_v in zip(side_nodes, _centered_y(k, 0.56)):
+                pos[node] = (x_center, y_v)
         else:
-            y_vals = np.linspace(1.25, -1.25, k) if k > 1 else [0.0]
-        for node, y_v in zip(node_list, y_vals):
-            pos[node] = (float(x_coord), float(y_v))
+            y_vals = _centered_y(k, 0.48)
+            for idx, (node, y_v) in enumerate(zip(side_nodes, y_vals)):
+                pos[node] = (x_pair[idx % 2], y_v)
+
+    k_z = len(z_nodes)
+    k_iso = len(iso_nodes)
+    if k_z > 0 and k_iso == 0:
+        if k_z <= 3:
+            y_vals = [float(v) for v in np.linspace(1.1, -1.1, k_z)] if k_z > 1 else [0.0]
+        else:
+            y_vals = _centered_y(k_z, 0.56)
+        for node, y_v in zip(z_nodes, y_vals):
+            pos[node] = (0.0, y_v)
+    elif k_z > 0 and k_iso > 0:
+        for idx, node in enumerate(z_nodes):
+            y_v = 0.55 + 0.62 * float(k_z - 1 - idx)
+            pos[node] = (0.0, y_v)
+        iso_x = (-0.30, 0.30)
+        for idx, node in enumerate(iso_nodes):
+            x_v = iso_x[idx % 2] if k_iso >= 4 else 0.0
+            y_v = -0.35 - 0.50 * float(idx)
+            pos[node] = (x_v, y_v)
+    elif k_iso > 0:
+        y_vals = _centered_y(k_iso, 0.50)
+        iso_x = (-0.30, 0.30)
+        for idx, (node, y_v) in enumerate(zip(iso_nodes, y_vals)):
+            x_v = iso_x[idx % 2] if k_iso >= 4 else 0.0
+            pos[node] = (x_v, y_v)
+
     return pos
+
+
+def _panel_layout_for_payload(
+    all_nodes: Sequence[str],
+    x_set: set[str],
+    y_set: set[str],
+    z_set: set[str],
+    payload: Mapping[str, Any],
+    ref_pos: dict[str, tuple[float, float]],
+) -> tuple[dict[str, tuple[float, float]], bool]:
+    """Return (pos, is_partitioned) using the panel's own side map when present."""
+    side_map = payload.get("side")
+    if isinstance(side_map, Mapping) and len(side_map) > 0:
+        return (
+            compute_separation_layout(all_nodes, x_set, y_set, z_set, side_map=side_map),
+            True,
+        )
+    return ref_pos, False
 
 
 def _role_sets(payload: Mapping[str, Any]) -> tuple[set[str], set[str], set[str]]:
@@ -243,6 +327,9 @@ def _draw_panel(
     z_set: set[str],
     unc_edges: set[tuple[str, str]] | None,
     edge_mi: Mapping[tuple[str, str], float] | None,
+    is_partitioned: bool = True,
+    xlim: tuple[float, float] | None = None,
+    ylim: tuple[float, float] | None = None,
 ) -> None:
     attrs = list(pos.keys())
     method = str(payload.get("method", "")).lower()
@@ -253,10 +340,82 @@ def _draw_panel(
     g.add_nodes_from(attrs)
     g.add_edges_from(edges)
 
-    # Subtle L | Z | R separation band shading
-    ax.axvspan(-0.70, 0.70, facecolor="#edf7ed", alpha=0.45, zorder=0)
-    ax.axvline(-0.70, color="#aaaaaa", linestyle=":", linewidth=0.9, alpha=0.7, zorder=0)
-    ax.axvline(0.70, color="#aaaaaa", linestyle=":", linewidth=0.9, alpha=0.7, zorder=0)
+    if pos:
+        ys = [xy[1] for xy in pos.values()]
+        y_min_p, y_max_p = min(ys), max(ys)
+    else:
+        y_min_p, y_max_p = -1.0, 1.0
+    xlim_eff = xlim if xlim is not None else (-3.45, 3.45)
+    ylim_eff = ylim if ylim is not None else (y_min_p - 0.55, y_max_p + 0.78)
+    y_top = ylim_eff[1] - 0.14
+
+    if is_partitioned:
+        # Distinct Sensitive (L) | Admissible (Z) | Outcome (R) bucket shading
+        ax.axvspan(-3.38, -0.78, facecolor="#fdecec", alpha=0.55, zorder=0)
+        ax.axvspan(-0.72, 0.72, facecolor="#edf7ed", alpha=0.55, zorder=0)
+        ax.axvline(-0.75, color="#888888", linestyle=":", linewidth=0.95, alpha=0.8, zorder=0)
+        ax.axvline(0.75, color="#888888", linestyle=":", linewidth=0.95, alpha=0.8, zorder=0)
+        ax.axvspan(0.78, 3.38, facecolor="#eaf2fb", alpha=0.55, zorder=0)
+
+        ax.text(
+            -2.08, y_top, "Sensitive (L)",
+            color="#a93226", fontsize=7.2, fontweight="bold",
+            ha="center", va="top", zorder=2,
+        )
+        ax.text(
+            0.0, y_top, "Admissible (Z)",
+            color="#2e7d32", fontsize=7.2, fontweight="bold",
+            ha="center", va="top", zorder=2,
+        )
+        ax.text(
+            2.08, y_top, "Outcome (R)",
+            color="#28588a", fontsize=7.2, fontweight="bold",
+            ha="center", va="top", zorder=2,
+        )
+
+        iso_coords = [
+            pos[a]
+            for a in attrs
+            if a not in x_set
+            and a not in y_set
+            and a not in z_set
+            and str(side_map.get(a, "")).strip().lower() == "isolated"
+        ]
+        if iso_coords:
+            ixs = [xy[0] for xy in iso_coords]
+            iys = [xy[1] for xy in iso_coords]
+            x0 = max(-0.68, min(ixs) - 0.30)
+            x1 = min(0.68, max(ixs) + 0.30)
+            y0 = min(iys) - 0.24
+            y1 = max(iys) + 0.24
+            iso_box = FancyBboxPatch(
+                (x0, y0),
+                x1 - x0,
+                y1 - y0,
+                boxstyle="round,pad=0.04,rounding_size=0.12",
+                facecolor="#f3f3f3",
+                edgecolor="#999999",
+                linestyle="--",
+                linewidth=0.9,
+                alpha=0.92,
+                zorder=0.5,
+            )
+            ax.add_patch(iso_box)
+            ax.text(
+                0.5 * (x0 + x1), y0 - 0.08, "Isolated",
+                color="#555555", fontsize=6.4, fontweight="bold",
+                ha="center", va="top", zorder=2,
+            )
+    else:
+        # Unconstrained panels: show only the subtle Z separator band
+        ax.axvspan(-0.72, 0.72, facecolor="#edf7ed", alpha=0.35, zorder=0)
+        ax.axvline(-0.75, color="#888888", linestyle=":", linewidth=0.95, alpha=0.8, zorder=0)
+        ax.axvline(0.75, color="#888888", linestyle=":", linewidth=0.95, alpha=0.8, zorder=0)
+        ax.text(
+            0.0, y_top, "Admissible (Z)",
+            color="#2e7d32", fontsize=7.2, fontweight="bold",
+            ha="center", va="top", zorder=2,
+        )
 
     # Light background shading halo indicating each free attribute's side (L / R / isolated)
     halo_colors = []
@@ -282,8 +441,8 @@ def _draw_panel(
             ax=ax,
             nodelist=halo_nodes,
             node_color=halo_colors,
-            node_size=920,
-            alpha=0.75,
+            node_size=820,
+            alpha=0.78,
         )
         if h_col is not None:
             h_col.set_zorder(1)
@@ -304,7 +463,7 @@ def _draw_panel(
                 arrows=True,
                 arrowstyle="-",
                 connectionstyle="arc3,rad=0.14",
-                node_size=460,
+                node_size=420,
             )
 
     # Draw active edges scaled by real MI if provided (slightly curved to avoid node occlusion)
@@ -326,7 +485,7 @@ def _draw_panel(
             arrows=True,
             arrowstyle="-",
             connectionstyle="arc3,rad=0.10",
-            node_size=460,
+            node_size=420,
         )
 
     node_colors = []
@@ -348,7 +507,7 @@ def _draw_panel(
         node_color=node_colors,
         edgecolors="#222222",
         linewidths=1.0,
-        node_size=460,
+        node_size=420,
     )
     if n_col is not None:
         n_col.set_zorder(4)
@@ -356,16 +515,17 @@ def _draw_panel(
         g,
         pos,
         ax=ax,
-        font_size=7.0,
+        font_size=6.8,
         font_weight="bold",
-        bbox={"facecolor": "white", "alpha": 0.68, "edgecolor": "none", "pad": 0.6},
+        bbox={"facecolor": "white", "alpha": 0.72, "edgecolor": "none", "pad": 0.5},
     )
     for txt in lbl_dict.values():
         txt.set_zorder(5)
     n_rej = int(payload.get("n_rejected_total", 0))
     lbl = _LABELS.get(method, method)
-    ax.set_title(f"{lbl}\n(|E|={len(edges)}, rej={n_rej})", fontsize=9.0)
-    ax.margins(x=0.22, y=0.18)
+    ax.set_title(f"{lbl}\n(|E|={len(edges)}, rej={n_rej})", fontsize=9.0, pad=6)
+    ax.set_xlim(*xlim_eff)
+    ax.set_ylim(*ylim_eff)
     ax.axis("off")
 
 
@@ -460,7 +620,7 @@ def plot_structure_panels(
         or by_method.get("prefair_g")
         or ref_layout_payload
     )
-    pos = compute_separation_layout(
+    ref_pos = compute_separation_layout(
         all_nodes,
         x_set,
         y_set,
@@ -476,10 +636,27 @@ def plot_structure_panels(
         unc_aim = _edges_from_payload(by_method["aim"]) if "aim" in by_method else None
         rows_spec.append((aim_order, unc_aim))
 
+    panel_layouts: dict[tuple[int, int], tuple[dict[str, tuple[float, float]], bool]] = {}
+    all_y: list[float] = []
+    for r_idx, (m_list, _) in enumerate(rows_spec):
+        for c_idx, m_name in enumerate(m_list):
+            p_pos, is_part = _panel_layout_for_payload(
+                all_nodes, x_set, y_set, z_set, by_method[m_name], ref_pos
+            )
+            panel_layouts[(r_idx, c_idx)] = (p_pos, is_part)
+            all_y.extend(xy[1] for xy in p_pos.values())
+
+    y_min = min(all_y) if all_y else -1.0
+    y_max = max(all_y) if all_y else 1.0
+    xlim = (-3.45, 3.45)
+    ylim = (y_min - 0.55, y_max + 0.78)
+    panel_w = 4.6
+    panel_h = min(6.2, max(4.2, 2.7 + 0.48 * (y_max - y_min)))
+
     n_rows = len(rows_spec)
     n_cols = max(len(r[0]) for r in rows_spec)
     fig, axes = plt.subplots(
-        n_rows, n_cols, figsize=(4.2 * n_cols, 4.1 * n_rows), squeeze=False
+        n_rows, n_cols, figsize=(panel_w * n_cols, panel_h * n_rows), squeeze=False
     )
 
     for r_idx, (m_list, unc_edges) in enumerate(rows_spec):
@@ -488,15 +665,19 @@ def plot_structure_panels(
             if c_idx >= len(m_list):
                 ax.axis("off")
                 continue
+            p_pos, is_part = panel_layouts[(r_idx, c_idx)]
             _draw_panel(
                 ax,
                 by_method[m_list[c_idx]],
-                pos=pos,
+                pos=p_pos,
                 x_set=x_set,
                 y_set=y_set,
                 z_set=z_set,
                 unc_edges=unc_edges,
                 edge_mi=edge_mi,
+                is_partitioned=is_part,
+                xlim=xlim,
+                ylim=ylim,
             )
 
     has_isolated = any(
@@ -554,7 +735,15 @@ def generate_structure_plots(
 ) -> list[Path]:
     """Read structures/*.json and generate side-by-side structure panels per dataset."""
     res_dir = Path(results_dir)
-    structures = _load_structures(res_dir / "structures")
+    if benchmark is not None and str(benchmark).strip().upper() == "B1":
+        structures = _load_structures(
+            res_dir / "structures",
+            skip_prefixes=("e2_", "e4_", "e5_", "e7_", "e9_"),
+            skip_substrings=("_nf0p1_", "_nf0p3_"),
+            seed=seed,
+        )
+    else:
+        structures = _load_structures(res_dir / "structures")
     if not structures:
         return []
 
